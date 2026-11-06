@@ -191,6 +191,39 @@ impl Controller {
             msgs.push(deleted);
             msgs.push(mk("m8", ada, false, 120, Some("Unread one"), "text"));
             msgs.push(mk("m9", bob, false, 60, Some("Unread two"), "text"));
+            // Older scrollback so every chat has a history to open, and the
+            // main group is long enough (100 messages) to exercise long loads.
+            let you = [me, ada, bob];
+            // (chat, messages, age of the newest, text of the newest: it is the
+            // chat list preview, so it has to match the seeded one)
+            for (jid, count, newest_ago, last) in [
+                (g, 80, 100_000, None),
+                (ada, 24, 200, Some("See you at 6!")),
+                (bob, 18, 6_000, Some("📷 Photo")),
+                ("100000012345678@lid", 12, 91_000, Some("ok")),
+                (
+                    "120363000000000002@newsletter",
+                    10,
+                    201_000,
+                    Some("1.18 released"),
+                ),
+                (
+                    "120363000000000003@g.us",
+                    14,
+                    901_000,
+                    Some("archived chat"),
+                ),
+            ] {
+                msgs.extend(filler(
+                    jid,
+                    &you,
+                    count,
+                    newest_ago,
+                    last,
+                    now,
+                    thumb.as_deref(),
+                ));
+            }
             for m in msgs.iter_mut() {
                 m.dto.text = m.dto.text.take().map(|t| t.replace("\\n", "\n"));
             }
@@ -201,7 +234,9 @@ impl Controller {
             self.mark(DIRTY_ALL);
             return;
         }
-        self.clone().select_chat(g.into()).await;
+        // WA_DEMO_CHAT=<jid> opens another chat first (default: the group).
+        let first = std::env::var("WA_DEMO_CHAT").unwrap_or_else(|_| g.into());
+        self.clone().select_chat(first).await;
         // WA_DEMO_OPEN=<overlay> opens one overlay for layout checks.
         match std::env::var("WA_DEMO_OPEN").as_deref() {
             Ok("reactions") => self.open_reactions("m4".into()),
@@ -310,4 +345,77 @@ impl Controller {
         s.flush();
         Some(jid)
     }
+}
+
+/// `count` varied messages for `chat`, the newest `newest_ago` seconds old and
+/// each one a little older than the next. Mixes short, wrapping, multi-line,
+/// link and photo rows so row heights differ.
+fn filler(
+    chat: &str,
+    people: &[&str],
+    count: usize,
+    newest_ago: i64,
+    last: Option<&str>,
+    now: i64,
+    thumb: Option<&str>,
+) -> Vec<UiMessage> {
+    let tag: String = chat
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(6)
+        .collect();
+    (0..count)
+        .map(|i| {
+            let id = format!("f{tag}-{i}");
+            let sender = people[i % people.len()];
+            let from_me = sender == people[0];
+            let newest = i + 1 == count;
+            let is_photo = match last {
+                Some(l) if newest => l.starts_with('📷'),
+                _ => i % 9 == 5,
+            };
+            let text = match i % 6 {
+                _ if is_photo => None,
+                _ if newest && last.is_some() => last.map(str::to_string),
+                0 => Some(format!("Earlier message {i}: a longer line that wraps across the bubble a couple of times so the rows have different heights.")),
+                1 => Some(format!("ok {i}")),
+                2 => Some(format!("Notes {i}\n• first\n• second\n• third")),
+                3 => Some(format!("See https://example.com/{i} for details")),
+                4 => Some("👍".to_string()),
+                _ => Some(format!("Message number {i}")),
+            };
+            let mut m = UiMessage {
+                dto: MessageDto {
+                    id,
+                    chat_jid: chat.into(),
+                    sender_jid: sender.into(),
+                    from_me,
+                    timestamp: now - newest_ago - ((count - i) as i64) * 180,
+                    text,
+                    kind: if is_photo { "image" } else { "text" }.into(),
+                    ..Default::default()
+                },
+                status: if from_me {
+                    MessageStatus::Read
+                } else {
+                    MessageStatus::None
+                },
+                ..Default::default()
+            };
+            if is_photo {
+                m.dto.thumbnail = thumb.map(Into::into);
+                m.dto.media = Some(MediaDto {
+                    kind: "image".into(),
+                    width: Some(160),
+                    height: Some(120),
+                    descriptor: MediaDescriptorDto {
+                        file_length: 48_213,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            m
+        })
+        .collect()
 }
