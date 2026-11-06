@@ -421,8 +421,13 @@ component Bubble inherits Rectangle {
                     rt := Text { text: msg.reactions; color: Theme.text; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
                 }
 
-                // hover actions: reply / edit / react / menu
-                if hover.has-hover && !msg.deleted && !msg.pending: Rectangle {
+                // hover actions: reply / edit / react / menu. The buttons sit over
+                // the bubble's TouchArea and take the pointer from it, so they count
+                // as hovered themselves; otherwise the bar vanishes the moment the
+                // pointer reaches it and flickers.
+                property <bool> actions-hot: hover.has-hover || act-reply.hovered || act-edit.hovered || act-react.hovered || act-menu.hovered;
+                Rectangle {
+                    visible: actions-hot && !msg.deleted && !msg.pending;
                     x: parent.width - self.width - 2px;
                     y: 2px;
                     height: 24px;
@@ -430,10 +435,10 @@ component Bubble inherits Rectangle {
                     border-radius: 12px;
                     background: msg.from-me ? Theme.bubble-out : Theme.bubble-in;
                     actions := HorizontalLayout {
-                        IconButton { icon: "↩"; size: 24px; clicked => { AppState.reply-to(msg.id); } }
-                        if msg.can-edit: IconButton { icon: "✏"; size: 24px; clicked => { AppState.edit(msg.id); } }
-                        IconButton { icon: "🙂"; size: 24px; clicked => { AppState.open-reactions(msg.id); } }
-                        IconButton { icon: "▾"; size: 24px; clicked => { menu.show(); } }
+                        act-reply := IconButton { icon: "↩"; size: 24px; clicked => { AppState.reply-to(msg.id); } }
+                        act-edit := IconButton { visible: msg.can-edit; width: msg.can-edit ? 24px : 0px; icon: "✏"; size: 24px; clicked => { AppState.edit(msg.id); } }
+                        act-react := IconButton { icon: "🙂"; size: 24px; clicked => { AppState.open-reactions(msg.id); } }
+                        act-menu := IconButton { icon: "▾"; size: 24px; clicked => { menu.show(); } }
                     }
                 }
 

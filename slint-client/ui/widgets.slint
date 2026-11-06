@@ -43,6 +43,7 @@ export component IconButton inherits Rectangle {
     in property <bool> active;
     in property <length> size: 36px;
     in property <color> fg: Theme.text-muted;
+    out property <bool> hovered: ta.has-hover;
     callback clicked();
     width: size;
     height: size;
