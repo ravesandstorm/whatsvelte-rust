@@ -122,6 +122,8 @@ component Bubble inherits Rectangle {
     in property <length> max-bubble: 520px;
     // the pane is waiting for this row to report its position
     in property <bool> reveal-pending;
+    // the newest row keeps some air above the composer
+    in property <bool> is-last;
     callback copy-text(string);
     callback reveal(length, length);
 
@@ -150,7 +152,7 @@ component Bubble inherits Rectangle {
         padding-left: 56px * Theme.zoom;
         padding-right: 56px * Theme.zoom;
         padding-top: msg.grouped ? 1px : 5px;
-        padding-bottom: msg.reactions != "" ? 15px : 1px;
+        padding-bottom: (msg.reactions != "" ? 15px : 1px) + (is-last ? 10px : 0px);
 
         // day separator
         if msg.day != "": HorizontalLayout {
@@ -614,13 +616,19 @@ export component ConversationPane inherits Rectangle {
             list := ListView {
                 width: parent.width;
                 height: parent.height;
+                // Row heights are estimates that shift as rows are measured. If the
+                // view was parked at the (estimated) bottom before the estimate
+                // moved, keep following it, so the real bottom is always reachable.
+                property <length> prev-height;
                 changed content-height => {
-                    if root.settle > 0 {
+                    if root.settle > 0 || (!root.reveal-pending && prev-height + self.content-y - self.visible-height > -2px && prev-height + self.content-y - self.visible-height < 2px) {
                         root.scroll-bottom();
                     }
+                    prev-height = self.content-height;
                 }
-                for msg in AppState.messages: Bubble {
+                for msg[idx] in AppState.messages: Bubble {
                     msg: msg;
+                    is-last: idx == AppState.messages.length - 1;
                     max-bubble: min(560px, root.width * 0.65);
                     reveal-pending: root.reveal-pending;
                     copy-text(t) => { root.copy-text(t); }
