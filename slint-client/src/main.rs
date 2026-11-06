@@ -208,7 +208,7 @@ fn debug_scroll_test(window: &AppWindow) {
                     }
                 }
                 if let Ok(prefix) = std::env::var("WA_SCROLL_SHOTS")
-                    && (sec % 10 == 0 || matches!(sec, 47 | 50 | 53))
+                    && (sec % 10 == 0 || matches!(sec, 44 | 47 | 50 | 53))
                     && let Ok(buf) = w.window().take_snapshot()
                     && let Some(img) = image::RgbaImage::from_raw(
                         buf.width(),
