@@ -64,6 +64,8 @@ fn main() -> anyhow::Result<()> {
     debug_snapshot(&window);
     #[cfg(debug_assertions)]
     debug_scroll_test(&window);
+    #[cfg(debug_assertions)]
+    debug_hover_test(&window);
 
     window.run()?;
 
@@ -146,6 +148,63 @@ fn debug_snapshot(window: &AppWindow) {
 /// the message list, up through the history, then back down. Logs the longest
 /// UI-thread stall per second, for profiling long chats. Also samples the
 /// model so a stuck list shows up in the log.
+/// Debug aid: `WA_HOVER_TEST=x1,y1;x2,y2` moves the pointer to the first point,
+/// then the second, saving `WA_SCROLL_SHOTS`-prefixed frames after each move.
+#[cfg(debug_assertions)]
+fn debug_hover_test(window: &AppWindow) {
+    use slint::LogicalPosition;
+    use slint::platform::WindowEvent;
+    let Ok(spec) = std::env::var("WA_HOVER_TEST") else {
+        return;
+    };
+    let pts: Vec<(f32, f32)> = spec
+        .split(';')
+        .filter_map(|p| {
+            let (x, y) = p.split_once(',')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        })
+        .collect();
+    let prefix = std::env::var("WA_SCROLL_SHOTS").unwrap_or_default();
+    let weak = window.as_weak();
+    let step = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let timer = Box::leak(Box::new(slint::Timer::default()));
+    timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(1500),
+        move || {
+            let Some(w) = weak.upgrade() else { return };
+            let n = step.get();
+            step.set(n + 1);
+            if n >= 3 {
+                let _ = slint::quit_event_loop();
+                return;
+            }
+            if n == 2 {
+                // settle: sample again without moving, to catch flicker
+            } else if let Some(&(x, y)) = pts.get(n) {
+                w.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: LogicalPosition::new(x, y),
+                });
+            }
+            // let the frame render before grabbing it
+            let weak2 = w.as_weak();
+            let prefix = prefix.clone();
+            slint::Timer::single_shot(std::time::Duration::from_millis(400), move || {
+                if let Some(w) = weak2.upgrade()
+                    && let Ok(buf) = w.window().take_snapshot()
+                    && let Some(img) = image::RgbaImage::from_raw(
+                        buf.width(),
+                        buf.height(),
+                        buf.as_bytes().to_vec(),
+                    )
+                {
+                    let _ = img.save(format!("{prefix}-hover{n}.png"));
+                }
+            });
+        },
+    );
+}
+
 #[cfg(debug_assertions)]
 fn debug_scroll_test(window: &AppWindow) {
     use slint::LogicalPosition;
