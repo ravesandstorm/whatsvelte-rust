@@ -69,20 +69,6 @@ export function touchChat(
   schedulePersistChats();
 }
 
-/** Decrement unread count for a chat as incoming messages are viewed/scrolled. */
-export function decrementUnread(jid: string, amount: number = 1) {
-  const c = chats.get(jid);
-  if (!c || c.unread <= 0) return;
-  const newUnread = Math.max(0, c.unread - amount);
-  if (newUnread !== c.unread) {
-    chats.set(jid, { ...c, unread: newUnread });
-    schedulePersistChats();
-    if (newUnread === 0) {
-      api.markRead(jid).catch((e) => console.error("markRead failed", e));
-    }
-  }
-}
-
 /** Mark entire chat read explicitly. */
 export function markChatAsRead(jid: string) {
   const c = chats.get(jid);

@@ -1,10 +1,13 @@
 // Viewport-driven read receipts: send a "read" ack for an incoming message only
 // once it has actually been scrolled into view (like WhatsApp Web), batched and
 // debounced. Used as a Svelte action on each incoming message bubble.
+//
+// This only sends receipts to the sender. The local unread badge is not
+// tracked per message: MessageList clears the whole chat once it's scrolled
+// to the bottom (markChatRead).
 
 import { api } from "./ipc";
 import { settings } from "./stores/settings.svelte";
-import { markMessageRead } from "./stores/messages.svelte";
 
 interface Pending {
   chatJid: string; // canonical key (local state)
@@ -40,7 +43,6 @@ function ensureObserver(): IntersectionObserver {
 }
 
 function enqueue(p: Pending) {
-  markMessageRead(p.chatJid, p.id);
   if (!settings.sendReadReceipts) return;
   const key = p.chatJid + "|" + p.id;
   if (acked.has(key)) return;

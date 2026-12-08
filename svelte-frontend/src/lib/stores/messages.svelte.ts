@@ -53,7 +53,7 @@ export function protoSenderJid(m: UiMessage): string {
   return m.wireSenderJid ?? m.senderJid;
 }
 
-import { chats, chatUi, decrementUnread } from "./chats.svelte";
+import { chats, chatUi, markChatAsRead } from "./chats.svelte";
 
 /** Messages kept in memory for chats that aren't open. */
 export const RESIDENT_TAIL = 20;
@@ -244,36 +244,25 @@ export function addHistoryMessages(list: MessageDto[], opts: { persist?: boolean
   }
 }
 
-/** Mark a single message read and decrement the chat's unread counter. */
-export function markMessageRead(jid: string, messageId: string) {
+/**
+ * The user has caught up on `jid` (the open chat is scrolled to the bottom):
+ * everything in it is read. Clears every resident unread flag and zeroes the
+ * chat's counter in one step, rather than ticking it down message by message.
+ */
+export function markChatRead(jid: string) {
   const arr = messagesByChat.get(jid);
-  if (!arr) return;
-  const idx = arr.findIndex((m) => m.id === messageId);
-  if (idx >= 0 && arr[idx].unread) {
-    arr[idx] = { ...arr[idx], unread: false };
-    persistMessage(arr[idx]);
-    commit(jid, arr);
-    decrementUnread(jid, 1);
-  }
-}
-
-/** Mark multiple messages read and decrement the chat's unread counter. */
-export function markMessagesRead(jid: string, messageIds: string[]) {
-  const arr = messagesByChat.get(jid);
-  if (!arr) return;
-  const idSet = new Set(messageIds);
-  let readCount = 0;
-  for (let i = 0; i < arr.length; i++) {
-    if (idSet.has(arr[i].id) && arr[i].unread) {
-      arr[i] = { ...arr[i], unread: false };
-      persistMessage(arr[i]);
-      readCount++;
+  if (arr) {
+    let changed = false;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i].unread) {
+        arr[i] = { ...arr[i], unread: false };
+        persistMessage(arr[i]);
+        changed = true;
+      }
     }
+    if (changed) commit(jid, arr);
   }
-  if (readCount > 0) {
-    commit(jid, arr);
-    decrementUnread(jid, readCount);
-  }
+  markChatAsRead(jid);
 }
 
 export function addOptimistic(jid: string, text: string, quoted: QuotedDto | null = null): string {

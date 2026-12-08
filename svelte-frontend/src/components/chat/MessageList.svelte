@@ -5,12 +5,13 @@
     hasOlder as olderInDb,
     loadOlder,
     loadUntil,
-    markMessagesRead,
+    markChatRead,
     openChat,
     trimChat,
     type UiMessage,
   } from "../../lib/stores/messages.svelte";
   import { isGroup } from "../../lib/util/jid";
+  import { chats } from "../../lib/stores/chats.svelte";
   import { scrollTarget, clearScrollTarget } from "../../lib/stores/scroll.svelte";
   import { smoothWheel } from "../../lib/smooth-scroll";
   import MessageBubble from "./MessageBubble.svelte";
@@ -35,13 +36,24 @@
   const rows = $derived(groupAlbums(visible));
   const hasOlder = $derived(messages.length > limit || olderInDb(chatJid));
 
-  // Identify the first unread incoming message to render the "Unread" divider above it
-  const firstUnreadId = $derived.by(() => {
-    const first = visible.find((m) => !m.fromMe && m.unread);
-    return first ? first.id : null;
-  });
+  // Where the "Unread" divider sits. Snapshotted when the chat opens (and when
+  // new messages arrive after you'd caught up) rather than derived from the
+  // per-message flags, so it doesn't hop around as messages get marked read —
+  // it stays put until you leave the chat.
+  let firstUnreadId = $state<string | null>(null);
 
-  const unreadCount = $derived(visible.filter((m) => !m.fromMe && m.unread).length);
+  // The chat's unread counter is the single source of truth for the badge.
+  const unreadCount = $derived(chats.get(chatJid)?.unread ?? 0);
+
+  const atBottom = (n: HTMLElement) => n.scrollHeight - n.scrollTop - n.clientHeight < 40;
+
+  /** Scrolled to the bottom of a focused window means everything is read:
+   * clear the whole chat at once instead of message by message. */
+  function catchUp() {
+    const n = el;
+    if (!n || !atBottom(n) || !document.hasFocus()) return;
+    if (unreadCount > 0 || visible.some((m) => m.unread)) markChatRead(chatJid);
+  }
 
   let prevJid = $state<string | null>(null);
   let prevLastId = $state<string | null>(null);
@@ -59,20 +71,23 @@
       const jid = chatJid;
       prevJid = jid;
       limit = PAGE;
+      firstUnreadId = null;
       untrack(() => {
         prevLastId = visible[visible.length - 1]?.id ?? null;
       });
       void untrack(() => openChat(jid)).then(async () => {
         if (jid !== chatJid) return; // switched away while loading
         prevLastId = untrack(() => visible[visible.length - 1]?.id ?? null);
+        const unreadMsg = untrack(() => visible.find((m) => !m.fromMe && m.unread));
+        firstUnreadId = unreadMsg?.id ?? null;
         await tick();
         if (!el) return;
-        const unreadMsg = visible.find((m) => !m.fromMe && m.unread);
         if (unreadMsg) {
           const divider = el.querySelector("[data-unread-divider]") as HTMLElement | null;
           if (divider) {
             divider.scrollIntoView({ block: "start" });
-            pinned = false;
+            // Short chats can't scroll the divider to the top: still at bottom.
+            pinned = atBottom(el);
           } else {
             el.scrollTop = el.scrollHeight;
             pinned = true;
@@ -81,13 +96,16 @@
           el.scrollTop = el.scrollHeight;
           pinned = true;
         }
+        // A short chat never scrolls, so no scroll event would fire to mark it.
+        catchUp();
       });
     }
   });
 
   // Handle auto-scroll logic on new messages:
   // Outgoing messages auto-scroll to bottom.
-  // Incoming messages stay unread below the scroll point without auto-scrolling down!
+  // Incoming messages follow (and are read) only if you were already at the
+  // bottom of a focused window; otherwise they stay unread below the fold.
   // Keyed on the newest message's id (not the list length), so older pages
   // being prepended from IndexedDB never count as a new arrival.
   $effect(() => {
@@ -102,9 +120,30 @@
         if (el) el.scrollTop = el.scrollHeight;
         pinned = true;
       });
+    } else if (pinned && document.hasFocus()) {
+      void tick().then(() => {
+        if (el) el.scrollTop = el.scrollHeight;
+        catchUp();
+      });
     } else {
       pinned = false;
+      // First message(s) since you caught up: start a fresh divider above the
+      // earliest one (several can land in one batch). Catching up clears every
+      // flag, so the first still-flagged message is exactly that.
+      untrack(() => {
+        const divider = visible.find((m) => m.id === firstUnreadId);
+        if (!divider?.unread) {
+          firstUnreadId = visible.find((m) => !m.fromMe && m.unread)?.id ?? newest.id;
+        }
+      });
     }
+  });
+
+  // Coming back to the window while parked at the bottom also counts as reading.
+  $effect(() => {
+    const onFocus = () => catchUp();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
   });
 
   async function jumpToBottom() {
@@ -118,10 +157,7 @@
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     }
     pinned = true;
-    const unreadIds = visible.filter((m) => !m.fromMe && m.unread).map((m) => m.id);
-    if (unreadIds.length > 0) {
-      markMessagesRead(chatJid, unreadIds);
-    }
+    markChatRead(chatJid);
   }
 
   // Briefly highlighted message after a jump (tapping a reply's quoted preview).
@@ -188,7 +224,7 @@
   async function onScroll() {
     const node = el;
     if (!node) return;
-    const isAtBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 40;
+    const isAtBottom = atBottom(node);
     pinned = isAtBottom;
 
     // Back at the latest messages after reading far up: unmount the old pages
@@ -203,16 +239,11 @@
         trimTimer = null;
         const n = el;
         if (!n || limit <= PAGE * 2) return;
-        if (n.scrollHeight - n.scrollTop - n.clientHeight < 40) void releaseOlderPages();
+        if (atBottom(n)) void releaseOlderPages();
       }, 250);
     }
 
-    if (isAtBottom && unreadCount > 0) {
-      const unreadIds = visible.filter((m) => !m.fromMe && m.unread).map((m) => m.id);
-      if (unreadIds.length > 0) {
-        markMessagesRead(chatJid, unreadIds);
-      }
-    }
+    if (isAtBottom) catchUp();
 
     // Near the top with more history available → reveal an older page and keep
     // the current messages visually in place (no jump).
