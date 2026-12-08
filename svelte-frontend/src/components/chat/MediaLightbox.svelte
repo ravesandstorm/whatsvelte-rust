@@ -32,6 +32,13 @@
   let startY = 0;
   let startTx = 0;
   let startTy = 0;
+  // Whether the current press started on the bare backdrop, and whether it
+  // turned into a drag. With pointer capture on the overlay, the click that
+  // ends a pan is retargeted to the overlay itself — so "target is the
+  // backdrop" alone can't tell a pan from a backdrop click.
+  let downOnBackdrop = false;
+  let moved = false;
+  const DRAG_SLOP = 4; // px of travel before a press counts as a drag
 
   const MIN = 1;
   const MAX = 8;
@@ -72,9 +79,13 @@
   const hasNext = $derived(total > 1 && ui.lightboxIndex < total - 1);
 
   function onBackdropClick(e: MouseEvent) {
-    // Close only when the click lands on the empty backdrop, not on the image,
-    // video, or toolbar.
-    if (e.target === e.currentTarget) close();
+    // Close only for a genuine click on the empty backdrop: the press must
+    // have started there (not on the image, video or toolbar) and must not
+    // have been a pan.
+    const closeIt = e.target === e.currentTarget && downOnBackdrop && !moved;
+    downOnBackdrop = false;
+    moved = false;
+    if (closeIt) close();
   }
 
   function onWheel(e: WheelEvent) {
@@ -89,7 +100,9 @@
   }
 
   function onPointerDown(e: PointerEvent) {
-    if (isVideo || scale === MIN) return;
+    downOnBackdrop = e.target === e.currentTarget;
+    moved = false;
+    if (isVideo || scale === MIN || e.button !== 0) return;
     dragging = true;
     startX = e.clientX;
     startY = e.clientY;
@@ -100,6 +113,7 @@
 
   function onPointerMove(e: PointerEvent) {
     if (!dragging) return;
+    if (!moved && Math.hypot(e.clientX - startX, e.clientY - startY) > DRAG_SLOP) moved = true;
     tx = startTx + (e.clientX - startX);
     ty = startTy + (e.clientY - startY);
   }
@@ -143,6 +157,7 @@
     onpointerdown={onPointerDown}
     onpointermove={onPointerMove}
     onpointerup={onPointerUp}
+    onpointercancel={onPointerUp}
     role="presentation"
   >
     <div class="toolbar">
