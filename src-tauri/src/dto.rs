@@ -152,6 +152,15 @@ pub struct ChatFlagsDto {
     pub archived: Option<bool>,
 }
 
+/// Another of our devices marked a chat as read. Emitted on `wa://chat/read`.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReadDto {
+    pub jid: String,
+    /// Time of the last message it covered, Unix epoch seconds.
+    pub up_to: i64,
+}
+
 /// A patch to an already-rendered message: a revoke (delete), an edit, or a
 /// reaction. Emitted on `wa://message/update`. References the target by id.
 #[derive(Debug, Serialize)]

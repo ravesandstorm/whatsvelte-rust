@@ -26,8 +26,8 @@ use whatsapp_rust::wacore::types::events::{EventHandler, EventInterest};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::dto::{
-    ChatDto, ChatFlagsDto, HistoryDto, MediaDescriptorDto, MediaDto, MessageDto, MessageUpdateDto,
-    QuotedDto, ReceiptDto,
+    ChatDto, ChatFlagsDto, ChatReadDto, HistoryDto, MediaDescriptorDto, MediaDto, MessageDto,
+    MessageUpdateDto, QuotedDto, ReceiptDto,
 };
 
 /// Catch-all topic: debug builds mirror every event here; in release only kinds
@@ -54,6 +54,7 @@ const FORWARDED: &[EventKind] = &[
     EventKind::MuteUpdate,
     EventKind::PinUpdate,
     EventKind::ArchiveUpdate,
+    EventKind::MarkChatAsReadUpdate,
     EventKind::DeleteMessageForMeUpdate,
     EventKind::GroupUpdate,
     EventKind::ContactUpdated,
@@ -157,6 +158,19 @@ pub async fn pump(app: AppHandle, session_id: String, rx: Receiver<Arc<Event>>) 
                     "payload": serde_json::to_value(dto).unwrap_or(Value::Null),
                 });
                 emit(&app, "wa://chat/flags", envelope);
+                continue;
+            }
+            // A chat marked read on another linked device.
+            Event::MarkChatAsReadUpdate(u) => {
+                let Some(dto) = chat_read_dto(u) else {
+                    continue;
+                };
+                let envelope = json!({
+                    "sessionId": session_id,
+                    "kind": "ChatRead",
+                    "payload": serde_json::to_value(dto).unwrap_or(Value::Null),
+                });
+                emit(&app, "wa://chat/read", envelope);
                 continue;
             }
             // Delete-for-me synced from another linked device (or our own re-sync
@@ -316,6 +330,25 @@ fn chat_flags_dto(event: &Event) -> ChatFlagsDto {
         _ => {}
     }
     dto
+}
+
+/// Normalize "chat marked read" to the UI shape. `None` for "marked unread", and
+/// when the update doesn't say which messages it covers: that includes the echo
+/// of our own `mark_read` (sent without a range), whose only time is when it was
+/// sent, so it could wrongly cover a message still on its way to us.
+fn chat_read_dto(
+    u: &whatsapp_rust::wacore::types::events::MarkChatAsReadUpdate,
+) -> Option<ChatReadDto> {
+    if u.action.read != Some(true) {
+        return None;
+    }
+    let t = u.action.message_range.as_ref()?.last_message_timestamp?;
+    // Seconds, but tolerate a client that writes milliseconds.
+    let up_to = if t > 100_000_000_000 { t / 1000 } else { t };
+    (up_to > 0).then(|| ChatReadDto {
+        jid: normalize_chat_jid(&u.jid.to_string()),
+        up_to,
+    })
 }
 
 /// Normalize a `Receipt` to the UI shape, returning `None` for receipt types the
@@ -914,5 +947,50 @@ fn topic_for(kind: EventKind) -> &'static str {
             "wa://error/stream"
         }
         _ => GLOBAL_TOPIC,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whatsapp_rust::wacore::types::events::MarkChatAsReadUpdate;
+
+    fn update(read: Option<bool>, last_message_timestamp: Option<i64>) -> MarkChatAsReadUpdate {
+        MarkChatAsReadUpdate {
+            jid: "15550000001@s.whatsapp.net".parse().expect("jid"),
+            timestamp: Default::default(),
+            action: Box::new(wa::sync_action_value::MarkChatAsReadAction {
+                read,
+                message_range: last_message_timestamp.map(|t| {
+                    wa::sync_action_value::SyncActionMessageRange {
+                        last_message_timestamp: Some(t),
+                        ..Default::default()
+                    }
+                }),
+            }),
+            from_full_sync: false,
+        }
+    }
+
+    #[test]
+    fn chat_read_carries_the_last_covered_message_time() {
+        let want = Some(ChatReadDto {
+            jid: "15550000001@s.whatsapp.net".into(),
+            up_to: 1_700_000_000,
+        });
+        assert_eq!(chat_read_dto(&update(Some(true), Some(1_700_000_000))), want);
+        assert_eq!(chat_read_dto(&update(Some(true), Some(1_700_000_000_000))), want);
+    }
+
+    #[test]
+    fn chat_read_ignores_unread_marks_and_updates_without_a_range() {
+        assert_eq!(chat_read_dto(&update(Some(false), Some(1_700_000_000))), None);
+        assert_eq!(chat_read_dto(&update(Some(true), None)), None);
+        assert_eq!(chat_read_dto(&update(Some(true), Some(0))), None);
+    }
+
+    #[test]
+    fn chat_read_is_forwarded_in_release_builds() {
+        assert!(FORWARDED.contains(&EventKind::MarkChatAsReadUpdate));
     }
 }
