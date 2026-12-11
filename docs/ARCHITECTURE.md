@@ -215,8 +215,8 @@ known limitations are in [`phase-2-frontend.md`](./phase-2-frontend.md) §"Part 
   composer + emoji reactions (`send_reaction`).
 - **Message lifecycle** — deleted (REVOKE tombstone), edited (MESSAGE_EDIT +
   marker; encrypted-edit path is a follow-up), receipt **display** (normalized
-  `Event::Receipt` → ticks), receipt **send** (viewport `IntersectionObserver` →
-  `mark_read_messages`, privacy-gated). Revoke/edit/reaction all arrive inside
+  `Event::Receipt` → ticks), receipt **send** (per-chat unread list →
+  persisted outbox → `mark_read_messages`, at most once, privacy-gated). Revoke/edit/reaction all arrive inside
   `Event::Message` and are routed to `wa://message/update`.
 - **App surfaces** — settings panel (account, zoom, wallpaper, enter-to-send,
   read-receipt toggle); server-synced mute/pin/archive (`wa://chat/flags`,

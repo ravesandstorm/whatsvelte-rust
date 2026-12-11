@@ -77,9 +77,10 @@ Events (`wa://` envelope `{sessionId, kind, payload}`): `wa://auth/qr`,
 A single hub registers every `wa://` listener once and routes payloads:
 - `wa://auth/*` and `wa://conn/state` → `session` store (+ `refreshStatus()`
   re-reads `auth_status`).
-- `wa://history` → `upsertChatFromDto` per chat + `addHistoryMessages`.
-- `wa://message` → `addMessage` + `touchChat` (bumps preview/time/unread) +
-  `setChatName` from pushName.
+- `wa://history` → `upsertChatFromDto` per chat + `addHistoryMessages` +
+  `noteHistory` (unread).
+- `wa://message` → `addMessage` + `touchChat` (bumps preview/time) +
+  `noteArrival` (unread) + `setChatName` from pushName.
 
 Stores (`lib/stores/*.svelte.ts`, Svelte 5 runes + `SvelteMap`):
 - **`session`** — loggedIn / connected / jid / qrCode / pairCode.
@@ -157,7 +158,8 @@ New IPC added in Part B:
   `media` + `quoted`.
 - Events: `wa://receipt` (normalized `ReceiptDto`), `wa://message/update`
   (`MessageUpdateDto` — revoke / edit / reaction), `wa://chat/flags`
-  (`ChatFlagsDto` — mute / pin / archive).
+  (`ChatFlagsDto` — mute / pin / archive), `wa://chat/read` (`ChatReadDto` —
+  marked read on another device).
 - The `Event::Message` arm in `bridge.rs` now classifies **control messages**
   first (revoke / edit / reaction) and routes them to `wa://message/update`
   instead of adding a bubble; the message store exposes `applyReceipt` /
@@ -207,9 +209,14 @@ New IPC added in Part B:
   `secret_encrypted_message` edit path is not yet decoded.
 - **Read receipts — display** (M4) — `Event::Receipt` normalized to
   `delivered`/`read`/`played`; per-message ticks (✓ / ✓✓ / blue ✓✓).
-- **Read receipts — send** (M5) — an `IntersectionObserver` (`lib/receipts.ts`)
-  acks incoming messages once actually scrolled into view, batched/debounced via
-  `mark_read_messages`; gated on the Settings privacy toggle.
+- **Unread + read receipts — send** (M5) — each chat row keeps a list of its
+  unread messages and a read cutoff (`lib/read-state.ts`, pure rules; applied by
+  `stores/read.svelte.ts`). A receipt is owed only for a message on that list:
+  when it has been on screen in a focused window (`lib/receipts.ts`), or when the
+  bottom of the chat is reached. Reads on another device clear it without one.
+  Owed receipts wait in the chat row (`lib/receipt-outbox.ts`), are removed and
+  saved *before* sending so none repeats, and go back only if the send failed.
+  With the privacy toggle off nothing is sent, then or later.
 
 ### App surfaces
 - **Settings area** (M2) — `SettingsPanel` with Account (logout), Appearance
@@ -231,7 +238,7 @@ New IPC added in Part B:
 | M2 | Settings + wallpapers | — | SettingsPanel.svelte, settings.svelte.ts, per-chat/global wallpaper, enter-to-send, privacy toggle |
 | M3 | Name addressing | ContactDto + verifiedName/lid | group-participant name resolution via contacts store |
 | M4 | Read receipts (display) | normalize Event::Receipt → wa://receipt | UiMessage.status, applyReceipt, ✓/✓✓/blue ticks |
-| M5 | Read receipts (send) | mark_read_messages (per-message) | lib/receipts.ts IntersectionObserver, privacy-gated |
+| M5 | Read receipts (send) | mark_read_messages (per-message) | read-state.ts, receipt-outbox.ts, receipts.ts; sent at most once, privacy-gated |
 | M6 | Deleted messages | REVOKE → wa://message/update | applyRevoke tombstone |
 | M7 | Edited messages | MESSAGE_EDIT → update | applyEdit + "edited" marker |
 | M8 | Reactions | detect reaction_message + send_reaction | reaction chips + hover-to-react picker |
