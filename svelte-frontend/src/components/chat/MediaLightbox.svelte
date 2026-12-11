@@ -35,16 +35,19 @@
   // Screen pixels per CSS pixel of the transform, captured when a drag starts.
   let dragRatio = 1;
   let imgEl: HTMLImageElement | undefined = $state();
+  let overlayEl: HTMLDivElement | undefined = $state();
   // Whether the current press started on the bare backdrop, and whether it
   // turned into a drag. With pointer capture on the overlay, the click that
   // ends a pan is retargeted to the overlay itself — so "target is the
   // backdrop" alone can't tell a pan from a backdrop click.
   let downOnBackdrop = false;
+  let downOnImage = false;
   let moved = false;
   const DRAG_SLOP = 4; // px of travel before a press counts as a drag
 
   const MIN = 1;
   const MAX = 8;
+  const DOUBLE_CLICK_SCALE = 2.5;
 
   // Resolve the asset URL whenever the open item changes, resetting view state.
   $effect(() => {
@@ -87,7 +90,6 @@
     // have been a pan.
     const closeIt = e.target === e.currentTarget && downOnBackdrop && !moved;
     downOnBackdrop = false;
-    moved = false;
     if (closeIt) close();
   }
 
@@ -99,36 +101,59 @@
     return imgEl.getBoundingClientRect().width / (imgEl.offsetWidth * scale) || 1;
   }
 
+  /** Set the translate, keeping the image on screen: an axis where the image is
+   * larger than the viewer can pan until its edge meets the viewer's edge; an
+   * axis where it fits stays centred. Layout sizes are in the translate's own
+   * CSS pixels, so the app-wide zoom needs no conversion here. */
+  function panTo(x: number, y: number) {
+    if (!imgEl || !overlayEl) return;
+    const maxX = Math.max(0, (imgEl.offsetWidth * scale - overlayEl.clientWidth) / 2);
+    const maxY = Math.max(0, (imgEl.offsetHeight * scale - overlayEl.clientHeight) / 2);
+    tx = Math.min(maxX, Math.max(-maxX, x));
+    ty = Math.min(maxY, Math.max(-maxY, y));
+  }
+
+  /** Zoom to `next`, keeping the image point under (clientX, clientY) fixed as
+   * far as the pan limits allow. */
+  function zoomTo(next: number, clientX: number, clientY: number) {
+    if (next === scale || !imgEl) return;
+    // Scaling is around the image's centre, which sits at the untransformed
+    // centre plus the translate, so in screen pixels:
+    //   t' = (P - C) - k·(P - C - t),  k = next / scale
+    const z = screenRatio();
+    const r = imgEl.getBoundingClientRect();
+    const px = clientX - (r.left + r.width / 2 - tx * z);
+    const py = clientY - (r.top + r.height / 2 - ty * z);
+    const k = next / scale;
+    scale = next;
+    panTo((px - k * (px - tx * z)) / z, (py - k * (py - ty * z)) / z);
+  }
+
   function onWheel(e: WheelEvent) {
     if (isVideo) return;
     e.preventDefault();
-    const next = Math.min(MAX, Math.max(MIN, scale - e.deltaY * 0.0015 * scale));
-    if (next === scale) return;
-    if (next === MIN) {
-      tx = 0;
-      ty = 0;
-      scale = next;
-      return;
-    }
-    // Zoom toward the cursor: keep the image point under it fixed. Scaling is
-    // around the image's centre, which sits at the untransformed centre plus
-    // the translate, so in screen pixels:
-    //   t' = (P - C) - k·(P - C - t),  k = next / scale
-    if (imgEl) {
-      const z = screenRatio();
-      const r = imgEl.getBoundingClientRect();
-      const cx = r.left + r.width / 2 - tx * z;
-      const cy = r.top + r.height / 2 - ty * z;
-      const k = next / scale;
-      tx = (e.clientX - cx - k * (e.clientX - cx - tx * z)) / z;
-      ty = (e.clientY - cy - k * (e.clientY - cy - ty * z)) / z;
-    }
-    scale = next;
+    zoomTo(
+      Math.min(MAX, Math.max(MIN, scale - e.deltaY * 0.0015 * scale)),
+      e.clientX,
+      e.clientY,
+    );
+  }
+
+  /** Double-click the image: zoom in at that point, or back out if zoomed. */
+  function onDblClick(e: MouseEvent) {
+    // While zoomed, pointer capture retargets the event to the overlay, so go
+    // by where the press landed. Buttons bubble here too (rapid ‹ › clicks).
+    if (isVideo || !downOnImage || moved || (e.target as Element).closest("button")) return;
+    zoomTo(scale > MIN ? MIN : DOUBLE_CLICK_SCALE, e.clientX, e.clientY);
   }
 
   function onPointerDown(e: PointerEvent) {
     downOnBackdrop = e.target === e.currentTarget;
+    downOnImage = e.target === imgEl;
     moved = false;
+    // Only the image and backdrop pan. Capturing a press on a toolbar button
+    // would steal its click.
+    if (!downOnBackdrop && !downOnImage) return;
     if (isVideo || scale === MIN || e.button !== 0) return;
     dragging = true;
     startX = e.clientX;
@@ -142,8 +167,10 @@
   function onPointerMove(e: PointerEvent) {
     if (!dragging) return;
     if (!moved && Math.hypot(e.clientX - startX, e.clientY - startY) > DRAG_SLOP) moved = true;
-    tx = startTx + (e.clientX - startX) / dragRatio;
-    ty = startTy + (e.clientY - startY) / dragRatio;
+    panTo(
+      startTx + (e.clientX - startX) / dragRatio,
+      startTy + (e.clientY - startY) / dragRatio,
+    );
   }
 
   function onPointerUp() {
@@ -172,15 +199,17 @@
   }
 </script>
 
-<svelte:window onkeydown={onKey} />
+<svelte:window onkeydown={onKey} onresize={() => panTo(tx, ty)} />
 
 {#if media}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
+    bind:this={overlayEl}
     class="overlay"
     class:grab={!isVideo && scale > MIN}
     class:grabbing={dragging}
     onclick={onBackdropClick}
+    ondblclick={onDblClick}
     onwheel={onWheel}
     onpointerdown={onPointerDown}
     onpointermove={onPointerMove}
@@ -269,6 +298,7 @@
     inset: 0;
     z-index: 50;
     display: grid;
+    grid-template: 100% / 100%;
     place-items: center;
     background: rgba(0, 0, 0, 0.9);
     overflow: hidden;
@@ -347,16 +377,18 @@
     font-size: 15px;
   }
   .zoom {
-    max-width: 92vw;
-    max-height: 92vh;
+    /* Percentages, not vw/vh: those ignore the app-wide CSS zoom and would
+       overflow the viewer, leaving the media off-centre. */
+    max-width: 92%;
+    max-height: 92%;
     object-fit: contain;
     /* No transition while dragging/zooming would make panning feel laggy. */
     will-change: transform;
     -webkit-user-drag: none;
   }
   video {
-    max-width: 92vw;
-    max-height: 92vh;
+    max-width: 92%;
+    max-height: 92%;
     outline: none;
   }
   /* Overlay (blurred thumbnail + spinner/error) sitting over the full media
@@ -365,6 +397,7 @@
     position: absolute;
     inset: 0;
     display: grid;
+    grid-template: 100% / 100%;
     place-items: center;
     pointer-events: none;
   }
