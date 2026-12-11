@@ -32,6 +32,9 @@
   let startY = 0;
   let startTx = 0;
   let startTy = 0;
+  // Screen pixels per CSS pixel of the transform, captured when a drag starts.
+  let dragRatio = 1;
+  let imgEl: HTMLImageElement | undefined = $state();
   // Whether the current press started on the bare backdrop, and whether it
   // turned into a drag. With pointer capture on the overlay, the click that
   // ends a pan is retargeted to the overlay itself — so "target is the
@@ -88,13 +91,37 @@
     if (closeIt) close();
   }
 
+  /** Screen pixels per CSS pixel of the translate. Not 1 when the app-wide
+   * Ctrl/Cmd zoom (CSS `zoom` on <html>) is set, so pointer deltas and
+   * on-screen rects have to be converted before they go into the transform. */
+  function screenRatio(): number {
+    if (!imgEl || !imgEl.offsetWidth) return 1;
+    return imgEl.getBoundingClientRect().width / (imgEl.offsetWidth * scale) || 1;
+  }
+
   function onWheel(e: WheelEvent) {
     if (isVideo) return;
     e.preventDefault();
     const next = Math.min(MAX, Math.max(MIN, scale - e.deltaY * 0.0015 * scale));
+    if (next === scale) return;
     if (next === MIN) {
       tx = 0;
       ty = 0;
+      scale = next;
+      return;
+    }
+    // Zoom toward the cursor: keep the image point under it fixed. Scaling is
+    // around the image's centre, which sits at the untransformed centre plus
+    // the translate, so in screen pixels:
+    //   t' = (P - C) - k·(P - C - t),  k = next / scale
+    if (imgEl) {
+      const z = screenRatio();
+      const r = imgEl.getBoundingClientRect();
+      const cx = r.left + r.width / 2 - tx * z;
+      const cy = r.top + r.height / 2 - ty * z;
+      const k = next / scale;
+      tx = (e.clientX - cx - k * (e.clientX - cx - tx * z)) / z;
+      ty = (e.clientY - cy - k * (e.clientY - cy - ty * z)) / z;
     }
     scale = next;
   }
@@ -108,14 +135,15 @@
     startY = e.clientY;
     startTx = tx;
     startTy = ty;
+    dragRatio = screenRatio();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
 
   function onPointerMove(e: PointerEvent) {
     if (!dragging) return;
     if (!moved && Math.hypot(e.clientX - startX, e.clientY - startY) > DRAG_SLOP) moved = true;
-    tx = startTx + (e.clientX - startX);
-    ty = startTy + (e.clientY - startY);
+    tx = startTx + (e.clientX - startX) / dragRatio;
+    ty = startTy + (e.clientY - startY) / dragRatio;
   }
 
   function onPointerUp() {
@@ -208,6 +236,7 @@
         ></video>
       {:else}
         <img
+          bind:this={imgEl}
           class="zoom"
           src={src}
           alt=""
