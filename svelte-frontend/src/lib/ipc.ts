@@ -16,6 +16,7 @@ import type {
   SendResultDto,
   StatusDto,
 } from "./types";
+import { settings } from "./stores/settings.svelte";
 
 export const api = {
   authStatus: () => invoke<StatusDto>("auth_status", {}),
@@ -58,9 +59,17 @@ export const api = {
     emoji: string,
     participant: string | null,
   ) => invoke<void>("send_reaction", { jid, targetId, fromMe, emoji, participant }),
-  markRead: (jid: string) => invoke<void>("mark_read", { jid }),
+  // Both "read" signals are gated here, the last stop before the wire, so no
+  // caller can leak a read while the user has read receipts turned off:
+  // `markRead` syncs "chat read" to the server (and from there to the phone),
+  // `markReadMessages` sends blue ticks to the sender. Local unread state is
+  // still cleared by the callers either way.
+  markRead: (jid: string) =>
+    settings.sendReadReceipts ? invoke<void>("mark_read", { jid }) : Promise.resolve(),
   markReadMessages: (jid: string, sender: string | null, messageIds: string[]) =>
-    invoke<void>("mark_read_messages", { jid, sender, messageIds }),
+    settings.sendReadReceipts
+      ? invoke<void>("mark_read_messages", { jid, sender, messageIds })
+      : Promise.resolve(),
   setChatMuted: (jid: string, muted: boolean) =>
     invoke<void>("set_chat_muted", { jid, muted }),
   setChatPinned: (jid: string, pinned: boolean) =>

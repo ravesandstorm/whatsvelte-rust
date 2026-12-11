@@ -56,6 +56,12 @@ async function flush() {
   timer = null;
   const batch = queue.splice(0);
   if (!batch.length) return;
+  // Receipts were switched off while this batch was waiting: drop it, and
+  // forget the acks so the messages aren't treated as already acknowledged.
+  if (!settings.sendReadReceipts) {
+    for (const p of batch) acked.delete(p.chatJid + "|" + p.id);
+    return;
+  }
   // The library marks per (chat, sender), so group accordingly.
   const groups = new Map<string, { chatJid: string; senderJid: string | null; ids: string[] }>();
   for (const p of batch) {

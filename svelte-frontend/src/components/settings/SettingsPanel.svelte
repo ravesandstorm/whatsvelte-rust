@@ -120,8 +120,8 @@
         />
       </label>
       <p class="muted small">
-        When off, your blue ticks aren't sent. (Whole-chat read state may still
-        sync from your phone.)
+        When off, nothing you read here is reported: no blue ticks to the
+        sender, and chats aren't marked read on your phone or other devices.
       </p>
     </section>
   </div>
