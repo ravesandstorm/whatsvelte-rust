@@ -11,7 +11,7 @@
     type UiMessage,
   } from "../../lib/stores/messages.svelte";
   import { isGroup } from "../../lib/util/jid";
-  import { chats } from "../../lib/stores/chats.svelte";
+  import { chats, chatUi } from "../../lib/stores/chats.svelte";
   import { scrollTarget, clearScrollTarget } from "../../lib/stores/scroll.svelte";
   import { smoothWheel } from "../../lib/smooth-scroll";
   import MessageBubble from "./MessageBubble.svelte";
@@ -137,6 +137,13 @@
         }
       });
     }
+  });
+
+  // Tell the store when the open chat is parked at the bottom, so an incoming
+  // message there doesn't bump the unread badge just to clear it a frame later.
+  $effect(() => {
+    chatUi.atBottom = pinned;
+    return () => (chatUi.atBottom = false);
   });
 
   // Coming back to the window while parked at the bottom also counts as reading.

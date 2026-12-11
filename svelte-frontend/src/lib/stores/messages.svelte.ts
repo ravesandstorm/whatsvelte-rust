@@ -251,8 +251,8 @@ export function addHistoryMessages(list: MessageDto[], opts: { persist?: boolean
  */
 export function markChatRead(jid: string) {
   const arr = messagesByChat.get(jid);
+  let changed = false;
   if (arr) {
-    let changed = false;
     for (let i = 0; i < arr.length; i++) {
       if (arr[i].unread) {
         arr[i] = { ...arr[i], unread: false };
@@ -262,7 +262,7 @@ export function markChatRead(jid: string) {
     }
     if (changed) commit(jid, arr);
   }
-  markChatAsRead(jid);
+  markChatAsRead(jid, changed);
 }
 
 export function addOptimistic(jid: string, text: string, quoted: QuotedDto | null = null): string {

@@ -19,7 +19,17 @@ export interface Chat {
 }
 
 export const chats = new SvelteMap<string, Chat>();
-export const chatUi = $state({ activeJid: null as string | null });
+export const chatUi = $state({
+  activeJid: null as string | null,
+  /** The open chat's list is scrolled to the bottom (set by MessageList). */
+  atBottom: false,
+});
+
+/** The user is looking at the latest messages of `jid` right now, so a new
+ * incoming message there is read on arrival and never counts as unread. */
+function isWatching(jid: string): boolean {
+  return chatUi.activeJid === jid && chatUi.atBottom && document.hasFocus();
+}
 
 /** Upsert from a history-sync chat row (keeps the higher timestamp / existing name). */
 export function upsertChatFromDto(d: ChatDto) {
@@ -59,7 +69,8 @@ export function touchChat(
     name: prev?.name ?? null,
     lastMessage: isNewer ? (lastMessage ?? prev?.lastMessage ?? null) : prev?.lastMessage ?? null,
     timestamp: Math.max(timestamp, prev?.timestamp ?? 0),
-    unread: incoming ? (prev?.unread ?? 0) + 1 : (prev?.unread ?? 0),
+    unread:
+      incoming && !isWatching(jid) ? (prev?.unread ?? 0) + 1 : (prev?.unread ?? 0),
     // A new message must not unpin/unmute/unarchive the chat.
     muted: prev?.muted,
     pinned: prev?.pinned,
@@ -69,14 +80,18 @@ export function touchChat(
   schedulePersistChats();
 }
 
-/** Mark entire chat read explicitly. */
-export function markChatAsRead(jid: string) {
+/** Mark entire chat read explicitly. `sync` forces the server-side "chat
+ * read" even when the counter is already 0 (a message read on arrival in an
+ * open chat never bumped it, but the phone still has to hear about it). */
+export function markChatAsRead(jid: string, sync = false) {
   const c = chats.get(jid);
-  if (c && c.unread > 0) {
+  if (!c) return;
+  const had = c.unread > 0;
+  if (had) {
     chats.set(jid, { ...c, unread: 0 });
     schedulePersistChats();
-    api.markRead(jid).catch((e) => console.error("markRead failed", e));
   }
+  if (had || sync) api.markRead(jid).catch((e) => console.error("markRead failed", e));
 }
 
 /**
