@@ -104,7 +104,7 @@
 
       const optimisticText = thumb ? caption || null : label;
       const tempId = addOptimisticMedia(jid, attachment.kind, optimisticText, thumb);
-      touchChat(jid, label, now, false);
+      touchChat(jid, label, now);
 
       try {
         const r = await api.sendMedia(jid, path, attachment.kind, opts);

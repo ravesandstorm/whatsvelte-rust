@@ -49,7 +49,7 @@ export async function sendGif(jid: string, gif: Gif): Promise<void> {
 
   const now = Math.floor(Date.now() / 1000);
   const tempId = addOptimisticMedia(jid, asVideo ? "video" : "image", null, thumb);
-  touchChat(jid, "🎞️ GIF", now, false);
+  touchChat(jid, "🎞️ GIF", now);
 
   let tempPath: string | null = null;
   try {

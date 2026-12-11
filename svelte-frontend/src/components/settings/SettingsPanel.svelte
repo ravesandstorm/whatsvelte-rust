@@ -5,9 +5,9 @@
   import {
     settings,
     setEnterToSend,
-    setSendReadReceipts,
     setWallpaper,
   } from "../../lib/stores/settings.svelte";
+  import { setReceiptsEnabled } from "../../lib/receipt-outbox";
   import { jidUser } from "../../lib/util/jid";
   import { zoomIn, zoomOut, zoomReset } from "../../lib/zoom";
   import { themeState, setTheme } from "../../lib/stores/theme.svelte";
@@ -116,7 +116,7 @@
         <input
           type="checkbox"
           checked={settings.sendReadReceipts}
-          onchange={(e) => setSendReadReceipts(e.currentTarget.checked)}
+          onchange={(e) => setReceiptsEnabled(e.currentTarget.checked)}
         />
       </label>
       <p class="muted small">

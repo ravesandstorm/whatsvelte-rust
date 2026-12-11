@@ -26,6 +26,15 @@ import {
   touchChat,
   upsertChatFromDto,
 } from "./chats.svelte";
+import {
+  noteArrival,
+  noteHistory,
+  noteReadElsewhere,
+  noteReadReceipt,
+  readStateReady,
+  upgradeReadState,
+} from "./read.svelte";
+import { flushReceipts } from "../receipt-outbox";
 import { canonicalJid, clearLidMap, learnLidMapping, loadLidMap, unifyLid } from "./lid";
 import { clearNameCache, learnName, loadNameCache } from "./contacts.svelte";
 import {
@@ -40,6 +49,7 @@ import {
 } from "../persist";
 import type {
   ChatFlagsDto,
+  ChatReadDto,
   HistoryDto,
   MessageDto,
   MessageUpdateDto,
@@ -129,6 +139,7 @@ export async function startEventBridge() {
   await on("wa://conn/state", () => {
     void (async () => {
       await refreshStatus();
+      if (session.connected) void flushReceipts(); // owed from while offline
       await maybeFetchNewsletters();
     })();
   });
@@ -141,8 +152,14 @@ export async function startEventBridge() {
     if (isBlankMessage(cm)) return; // protocol traffic: nothing to show
     const jid = cm.chatJid;
     const senderJid = cm.senderJid;
-    addMessage(cm);
-    touchChat(jid, cm.text, cm.timestamp, !cm.fromMe);
+    const isNew = addMessage(cm);
+    touchChat(jid, cm.text, cm.timestamp);
+    if (isNew) {
+      if (!cm.fromMe) noteArrival(cm);
+      // Sent from another of our devices (an echo of our own send isn't new):
+      // replying there means the chat was read there.
+      else noteReadElsewhere(jid, cm.timestamp);
+    }
     if (cm.pushName && !cm.fromMe) {
       setChatName(jid, cm.pushName);
       // Learn the *sender's* name too (matters for group participants, where the
@@ -163,17 +180,35 @@ export async function startEventBridge() {
       if (c.name) learnName(jid, c.name);
       void unifyLid(c.jid);
     }
-    addHistoryMessages(
-      h.messages.map((m) => {
-        const cm = canonicalMessage(m);
-        if (m.pushName && !m.fromMe) learnName(cm.senderJid || cm.chatJid, m.pushName);
-        if (m.senderJid && m.senderJid !== m.chatJid) void unifyLid(m.senderJid);
-        return cm;
-      }),
-    );
+    const messages = h.messages.map((m) => {
+      const cm = canonicalMessage(m);
+      if (m.pushName && !m.fromMe) learnName(cm.senderJid || cm.chatJid, m.pushName);
+      if (m.senderJid && m.senderJid !== m.chatJid) void unifyLid(m.senderJid);
+      return cm;
+    });
+    addHistoryMessages(messages);
+    const byChat = new Map<string, UiMessage[]>();
+    for (const m of messages) {
+      if (isBlankMessage(m)) continue;
+      const list = byChat.get(m.chatJid);
+      if (list) list.push(m);
+      else byChat.set(m.chatJid, [m]);
+    }
+    const reported = new Map(h.chats.map((c) => [canonicalJid(c.jid), c.unread]));
+    for (const jid of new Set([...byChat.keys(), ...reported.keys()])) {
+      noteHistory(jid, reported.get(jid) ?? 0, byChat.get(jid) ?? []);
+    }
+  });
+
+  // Marked read on another of our devices.
+  await on<ChatReadDto>("wa://chat/read", (r) => {
+    noteReadElsewhere(canonicalJid(r.jid), r.upTo);
+    void unifyLid(r.jid);
   });
 
   await on<ReceiptDto>("wa://receipt", (r) => {
+    const read = r.status === "read" || r.status === "played";
+    if (read && noteReadReceipt(r.messageIds)) return; // read on our phone
     const jid = canonicalJid(r.chatJid);
     if (jid.endsWith("@lid")) {
       // Mapping not learned yet: the messages live under the PN key, so applying
@@ -279,9 +314,11 @@ export async function startEventBridge() {
         for (const c of snap.chats) {
           const jid = canonicalJid(c.jid);
           if (jid !== c.jid) moves.push(movePersistedChat(c.jid, jid)); // re-key the stale LID chat
-          hydrateChat(jid === c.jid ? c : { ...c, jid });
+          hydrateChat(jid === c.jid ? c : { ...c, jid }, c.jid);
         }
         await Promise.all(moves);
+
+        await upgradeReadState();
 
         // Only the newest message per chat is restored up front (chat-list
         // preview + ticks). Full history stays in IndexedDB and is paged in
@@ -307,12 +344,14 @@ export async function startEventBridge() {
     session.hydrating = false;
     console.error("hydrate from cache failed", e);
   }
+  readStateReady();
 
   // 4. From now on, mirror store changes to IndexedDB. Enabling flushes the
   //    chat rows plus any message writes queued during hydration (live events
   //    that arrived meanwhile) — never a full rewrite of history.
   if (session.jid) await setAccount(session.jid);
   enablePersistence();
+  void flushReceipts(); // owed from the last run
 
   // If we're already connected at boot, seed the Channels section now (a later
   // wa://conn/state would also trigger this, but at startup it may not fire).

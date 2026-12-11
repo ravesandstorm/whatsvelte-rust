@@ -205,7 +205,7 @@
       };
       cancelReply();
       const tempId = addOptimistic(jid, body, quoted);
-      touchChat(jid, body, now, false);
+      touchChat(jid, body, now);
       try {
         const r = await api.sendReply(jid, body, target.id, quotedSender, quotedText);
         confirmOptimistic(jid, tempId, r.messageId);
@@ -218,7 +218,7 @@
     }
 
     const tempId = addOptimistic(jid, body);
-    touchChat(jid, body, now, false);
+    touchChat(jid, body, now);
     try {
       const r = await api.sendText(jid, body);
       confirmOptimistic(jid, tempId, r.messageId);

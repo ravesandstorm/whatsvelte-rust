@@ -395,6 +395,15 @@ export function schedulePersistChats() {
   }, DEBOUNCE_MS);
 }
 
+/** Write the chat rows now, for changes that must be on disk before the next
+ * step (see receipt-outbox.ts). */
+export async function persistChatsNow(): Promise<void> {
+  if (!enabled) return;
+  if (chatsTimer) clearTimeout(chatsTimer);
+  chatsTimer = null;
+  await track(flushChats());
+}
+
 function scheduleFlushMessages() {
   if (!enabled || msgTimer || pending.size === 0) return;
   msgTimer = setTimeout(() => {

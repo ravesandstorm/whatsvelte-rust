@@ -5,15 +5,15 @@
     hasOlder as olderInDb,
     loadOlder,
     loadUntil,
-    markChatRead,
     openChat,
     trimChat,
     type UiMessage,
   } from "../../lib/stores/messages.svelte";
   import { isGroup } from "../../lib/util/jid";
   import { chats, chatUi } from "../../lib/stores/chats.svelte";
+  import { markChatRead, unreadIds } from "../../lib/stores/read.svelte";
   import { scrollTarget, clearScrollTarget } from "../../lib/stores/scroll.svelte";
-  import { smoothWheel } from "../../lib/smooth-scroll";
+  import { smoothWheel, stopGlide } from "../../lib/smooth-scroll";
   import MessageBubble from "./MessageBubble.svelte";
   import { groupAlbums } from "../../lib/util/album";
 
@@ -30,6 +30,8 @@
   // Whether the viewport is parked at the bottom; only then do we auto-follow
   // new messages, so scrolling up to read history doesn't yank you back down.
   let pinned = $state(true);
+  // False while a newly opened chat is loading: `pinned` is the last chat's.
+  let positioned = $state(false);
 
   const visible = $derived(messages.slice(Math.max(0, messages.length - limit)));
   // Consecutive photos/videos of one album collapse into a single grid row.
@@ -37,8 +39,8 @@
   const hasOlder = $derived(messages.length > limit || olderInDb(chatJid));
 
   // Where the "Unread" divider sits. Snapshotted when the chat opens (and when
-  // new messages arrive after you'd caught up) rather than derived from the
-  // per-message flags, so it doesn't hop around as messages get marked read —
+  // new messages arrive after you'd caught up) rather than derived from what's
+  // unread now, so it doesn't hop around as messages get marked read —
   // it stays put until you leave the chat.
   let firstUnreadId = $state<string | null>(null);
 
@@ -52,7 +54,13 @@
   function catchUp() {
     const n = el;
     if (!n || !atBottom(n) || !document.hasFocus()) return;
-    if (unreadCount > 0 || visible.some((m) => m.unread)) markChatRead(chatJid);
+    markChatRead(chatJid);
+  }
+
+  /** The earliest unread message on the rendered page. */
+  function firstUnread(): string | null {
+    const ids = unreadIds(chatJid);
+    return ids.size ? (visible.find((m) => ids.has(m.id))?.id ?? null) : null;
   }
 
   let prevJid = $state<string | null>(null);
@@ -72,17 +80,17 @@
       prevJid = jid;
       limit = PAGE;
       firstUnreadId = null;
+      positioned = false;
       untrack(() => {
         prevLastId = visible[visible.length - 1]?.id ?? null;
       });
       void untrack(() => openChat(jid)).then(async () => {
         if (jid !== chatJid) return; // switched away while loading
         prevLastId = untrack(() => visible[visible.length - 1]?.id ?? null);
-        const unreadMsg = untrack(() => visible.find((m) => !m.fromMe && m.unread));
-        firstUnreadId = unreadMsg?.id ?? null;
+        firstUnreadId = untrack(firstUnread);
         await tick();
         if (!el) return;
-        if (unreadMsg) {
+        if (firstUnreadId) {
           const divider = el.querySelector("[data-unread-divider]") as HTMLElement | null;
           if (divider) {
             divider.scrollIntoView({ block: "start" });
@@ -96,6 +104,7 @@
           el.scrollTop = el.scrollHeight;
           pinned = true;
         }
+        positioned = true;
         // A short chat never scrolls, so no scroll event would fire to mark it.
         catchUp();
       });
@@ -128,12 +137,10 @@
     } else {
       pinned = false;
       // First message(s) since you caught up: start a fresh divider above the
-      // earliest one (several can land in one batch). Catching up clears every
-      // flag, so the first still-flagged message is exactly that.
+      // earliest one (several can land in one batch).
       untrack(() => {
-        const divider = visible.find((m) => m.id === firstUnreadId);
-        if (!divider?.unread) {
-          firstUnreadId = visible.find((m) => !m.fromMe && m.unread)?.id ?? newest.id;
+        if (!firstUnreadId || !unreadIds(chatJid).has(firstUnreadId)) {
+          firstUnreadId = firstUnread() ?? newest.id;
         }
       });
     }
@@ -142,7 +149,7 @@
   // Tell the store when the open chat is parked at the bottom, so an incoming
   // message there doesn't bump the unread badge just to clear it a frame later.
   $effect(() => {
-    chatUi.atBottom = pinned;
+    chatUi.atBottom = pinned && positioned;
     return () => (chatUi.atBottom = false);
   });
 
@@ -155,6 +162,7 @@
 
   async function jumpToBottom() {
     if (!el) return;
+    stopGlide(el);
     if (limit > PAGE * 2) {
       // Far up in history: drop the paged-in pages first, then land on the
       // bottom instantly. Shrinking the list during a smooth scroll left
@@ -163,8 +171,9 @@
     } else {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     }
-    pinned = true;
-    markChatRead(chatJid);
+    // Reaching the bottom marks the chat read (onScroll); being interrupted on
+    // the way there doesn't. If we were there already, nothing will scroll.
+    catchUp();
   }
 
   // Briefly highlighted message after a jump (tapping a reply's quoted preview).

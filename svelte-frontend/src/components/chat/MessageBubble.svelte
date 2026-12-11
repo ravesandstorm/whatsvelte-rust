@@ -199,11 +199,7 @@
   oncontextmenu={onContext}
   use:trackRead={{
     chatJid: message.chatJid,
-    wireChatJid: protoChatJid(message),
-    id: message.id,
-    ids: album?.map((m) => m.id),
-    senderJid: isGroup(message.chatJid) ? protoSenderJid(message) : null,
-    fromMe: message.fromMe,
+    ids: message.fromMe ? [] : (album ?? [message]).map((m) => m.id),
   }}
 >
   <div class="bubble" class:me={message.fromMe} class:bare={bareSticker}>

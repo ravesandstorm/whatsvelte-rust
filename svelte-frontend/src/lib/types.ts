@@ -109,6 +109,12 @@ export interface ChatFlagsDto {
   archived: boolean | null;
 }
 
+/** Another of our devices marked the chat read through `upTo` (epoch secs). */
+export interface ChatReadDto {
+  jid: string;
+  upTo: number;
+}
+
 export interface ReceiptDto {
   chatJid: string;
   senderJid: string;

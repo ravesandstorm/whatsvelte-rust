@@ -28,8 +28,6 @@ export interface UiMessage extends MessageDto {
   deleted?: boolean;
   /** Emoji reactions keyed by reactor JID ("" = none). */
   reactions?: Record<string, string>;
-  /** True if this incoming message hasn't been scrolled into view / read yet. */
-  unread?: boolean;
   /** The chat/sender JIDs exactly as the server addressed this message, when
    * they differ from the canonical (LID→PN) keys above. Protocol actions on the
    * message (receipts, reactions, deletes, quotes) must use these. */
@@ -53,7 +51,8 @@ export function protoSenderJid(m: UiMessage): string {
   return m.wireSenderJid ?? m.senderJid;
 }
 
-import { chats, chatUi, markChatAsRead } from "./chats.svelte";
+import { chats, chatUi } from "./chats.svelte";
+import { forgetUnread } from "./read.svelte";
 
 /** Messages kept in memory for chats that aren't open. */
 export const RESIDENT_TAIL = 20;
@@ -116,42 +115,11 @@ function commit(jid: string, arr: UiMessage[]) {
   }
 }
 
-/** Flag the last `chat.unread` incoming messages of `arr` as unread (and the
- * rest as read), in place. Returns the messages that changed. */
-function applyUnreadFlags(jid: string, arr: UiMessage[]): UiMessage[] {
-  const count = chats.get(jid)?.unread ?? 0;
-  const unreadIdx = new Set<number>();
-  for (let i = arr.length - 1; i >= 0 && unreadIdx.size < count; i--) {
-    if (!arr[i].fromMe) unreadIdx.add(i);
-  }
-  const changed: UiMessage[] = [];
-  for (let i = 0; i < arr.length; i++) {
-    const shouldBeUnread = unreadIdx.has(i);
-    if (!!arr[i].unread !== shouldBeUnread) {
-      arr[i] = { ...arr[i], unread: shouldBeUnread };
-      changed.push(arr[i]);
-    }
-  }
-  return changed;
-}
-
-/** Ensure the last `unreadCount` incoming messages in `jid` are flagged unread. */
-export function syncUnreadFlagForChat(jid: string) {
-  const arr = messagesByChat.get(jid);
-  if (!arr || arr.length === 0) return;
-  const changed = applyUnreadFlags(jid, arr);
-  if (!changed.length) return;
-  changed.forEach(persistMessage);
-  commit(jid, arr);
-}
-
-export function addMessage(m: UiMessage) {
-  if (isBlankMessage(m)) return;
-  const arr = ensure(m.chatJid);
-
-  // Incoming messages start unread by default unless explicitly marked read
-  const msgToAdd: UiMessage =
-    !m.fromMe && m.unread === undefined ? { ...m, unread: true } : m;
+/** Add a live message. Returns false when it isn't new to memory: a repeat of
+ * a resident one, or the server echo of a bubble we're already showing. */
+export function addMessage(msgToAdd: UiMessage): boolean {
+  if (isBlankMessage(msgToAdd)) return false;
+  const arr = ensure(msgToAdd.chatJid);
 
   if (msgToAdd.id) {
     const dupIdx = arr.findIndex((x) => x.id === msgToAdd.id);
@@ -162,7 +130,7 @@ export function addMessage(m: UiMessage) {
         persistMessage(arr[dupIdx]);
         commit(msgToAdd.chatJid, arr);
       }
-      return;
+      return false;
     }
   }
 
@@ -182,7 +150,7 @@ export function addMessage(m: UiMessage) {
       arr[tmp] = { ...msgToAdd, status: "sent" };
       persistMessage(arr[tmp]);
       commit(msgToAdd.chatJid, arr);
-      return;
+      return false;
     }
   }
 
@@ -190,13 +158,14 @@ export function addMessage(m: UiMessage) {
   persistMessageInsert(msgToAdd);
   commit(msgToAdd.chatJid, arr);
   if (msgToAdd.id && !exhausted.has(msgToAdd.chatJid)) void adoptStored(msgToAdd);
+  return true;
 }
 
 /**
  * Only the resident tail is checked for duplicates, so a server redelivery of
  * an older message looks new. Its write is insert-only (the stored copy wins);
- * here the in-memory bubble also adopts the stored copy, so status, reactions,
- * edits and read state aren't reset on screen.
+ * here the in-memory bubble also adopts the stored copy, so status, reactions
+ * and edits aren't reset on screen.
  */
 async function adoptStored(fresh: UiMessage) {
   const stored = await getPersistedMessage(fresh.chatJid, fresh.id);
@@ -234,35 +203,7 @@ export function addHistoryMessages(list: MessageDto[], opts: { persist?: boolean
     if (m.id) seen.add(m.id);
     if (persist) persistMessage(m);
   }
-  for (const jid of touched.keys()) {
-    const arr = messagesByChat.get(jid)!;
-    arr.sort((a, b) => a.timestamp - b.timestamp);
-    // Flag unread on the full batch *before* trimming, so the flags are
-    // persisted even for messages that don't stay resident.
-    applyUnreadFlags(jid, arr).forEach(persistMessage);
-    commit(jid, arr);
-  }
-}
-
-/**
- * The user has caught up on `jid` (the open chat is scrolled to the bottom):
- * everything in it is read. Clears every resident unread flag and zeroes the
- * chat's counter in one step, rather than ticking it down message by message.
- */
-export function markChatRead(jid: string) {
-  const arr = messagesByChat.get(jid);
-  let changed = false;
-  if (arr) {
-    for (let i = 0; i < arr.length; i++) {
-      if (arr[i].unread) {
-        arr[i] = { ...arr[i], unread: false };
-        persistMessage(arr[i]);
-        changed = true;
-      }
-    }
-    if (changed) commit(jid, arr);
-  }
-  markChatAsRead(jid, changed);
+  for (const jid of touched.keys()) commit(jid, messagesByChat.get(jid)!);
 }
 
 export function addOptimistic(jid: string, text: string, quoted: QuotedDto | null = null): string {
@@ -410,13 +351,12 @@ export async function loadUntil(jid: string, id: string, maxPages = 40): Promise
 }
 
 /** A chat was opened: page in enough history to show the unread messages (at
- * least one page), then re-derive unread flags over what's resident. */
+ * least one page). */
 export async function openChat(jid: string): Promise<void> {
   const unread = chats.get(jid)?.unread ?? 0;
   const want = Math.min(MAX_INITIAL, Math.max(PAGE, unread + 10));
   const have = messagesFor(jid).length;
   if (have < want && hasOlder(jid)) await loadOlder(jid, want - have);
-  syncUnreadFlagForChat(jid);
 }
 
 /** A chat was closed: drop its paged-in history back to the resident tail. */
@@ -515,6 +455,7 @@ export function applyRevoke(
 
 /** Remove a message entirely (delete-for-me — no tombstone, unlike revoke). */
 export function removeMessage(jid: string, targetId: string) {
+  forgetUnread(jid, targetId);
   persistMessageDelete(jid, targetId);
   const arr = messagesByChat.get(jid);
   if (!arr) return;
