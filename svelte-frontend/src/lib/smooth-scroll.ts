@@ -18,6 +18,14 @@ const LINE_PX = 40; // deltaMode=LINE → pixels
 const MIN_WHOLE_NOTCH_PX = 40;
 const EPS = 0.5;
 
+const stops = new WeakMap<HTMLElement, () => void>();
+
+/** End a glide in progress, so it can't cancel a scroll started by code (each
+ * glide frame writes `scrollTop`, which aborts a native smooth scroll). */
+export function stopGlide(node: HTMLElement) {
+  stops.get(node)?.();
+}
+
 export function smoothWheel(node: HTMLElement) {
   if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) {
     return {};
@@ -89,11 +97,18 @@ export function smoothWheel(node: HTMLElement) {
     target = clamp(target + dy);
   }
 
+  function stop() {
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+    remainder = 0;
+  }
+
   node.addEventListener("wheel", onWheel, { passive: false });
+  stops.set(node, stop);
   return {
     destroy() {
       node.removeEventListener("wheel", onWheel);
-      if (raf) cancelAnimationFrame(raf);
+      stop();
     },
   };
 }
