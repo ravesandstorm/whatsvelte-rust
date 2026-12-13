@@ -94,4 +94,9 @@ if [ -z "$1" ]; then
     exit 1
 fi
 
+if ! command -v jq >/dev/null 2>&1; then
+    echo "X Error: jq is not installed. Please install jq before releasing."
+    exit 1
+fi
+
 _bump_version "$1"
