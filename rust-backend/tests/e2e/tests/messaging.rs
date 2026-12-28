@@ -1,6 +1,7 @@
+#![recursion_limit = "512"]
+
 use e2e_tests::{TestClient, text_msg};
 use log::info;
-use wacore::types::events::Event;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 #[tokio::test]
@@ -81,9 +82,9 @@ async fn test_message_revoke() -> anyhow::Result<()> {
 
     client_a
         .client
-        .revoke_message(
+        .revoke_message_raw(
             jid_b,
-            msg_id.clone(),
+            msg_id.as_str(),
             whatsapp_rust::send::RevokeType::Sender,
         )
         .await?;
@@ -91,17 +92,19 @@ async fn test_message_revoke() -> anyhow::Result<()> {
 
     // B should receive the revoke as a protocol message
     let event = client_b
-        .wait_for_event(
-            30,
-            |e| matches!(e, Event::Message(msg, _) if msg.protocol_message.is_some()),
-        )
+        .wait_for_event(30, |e| {
+            e.messages().any(|m| m.message.protocol_message.is_set())
+        })
         .await?;
 
-    if let Event::Message(msg, _) = &*event {
-        let proto = msg.protocol_message.as_ref().unwrap();
+    if let Some(m) = event
+        .messages()
+        .find(|m| m.message.protocol_message.is_set())
+    {
+        let proto = m.message.protocol_message.as_option().unwrap();
         assert_eq!(
-            proto.r#type(),
-            wa::message::protocol_message::Type::Revoke,
+            proto.r#type,
+            Some(wa::message::protocol_message::Type::REVOKE),
             "Should be a revoke protocol message"
         );
     }
@@ -126,7 +129,10 @@ async fn test_message_has_push_name() -> anyhow::Result<()> {
     // set_push_name() sends a presence stanza AND an app state mutation IQ.
     // The IQ round-trip ensures the mock server has stored the name before we proceed.
     let push_name = "SenderBot";
-    client_a.client.profile().set_push_name(push_name).await?;
+    assert!(matches!(
+        client_a.client.profile().set_push_name(push_name).await?,
+        whatsapp_rust::PushNameOutcome::Synced
+    ));
     info!("Client A set push name to '{push_name}'");
 
     let jid_b = client_b.jid().await;
@@ -139,9 +145,12 @@ async fn test_message_has_push_name() -> anyhow::Result<()> {
 
     // Assert the push_name field on the received event
     let event = client_b.wait_for_text(text, 15).await?;
-    if let Event::Message(_, info) = &*event {
+    if let Some(m) = event
+        .messages()
+        .find(|m| m.message.conversation.as_deref() == Some(text))
+    {
         assert_eq!(
-            info.push_name, push_name,
+            m.info.push_name, push_name,
             "Received message push_name should match the sender's display name"
         );
     }

@@ -3,6 +3,8 @@
 
 use waproto::whatsapp as wa;
 
+pub use wa::client_payload::web_info::WebSubPlatform;
+
 #[derive(Debug, Clone)]
 pub struct ClientProfile {
     pub user_agent_platform: wa::client_payload::user_agent::Platform,
@@ -10,6 +12,9 @@ pub struct ClientProfile {
     pub os_version: String,
     pub manufacturer: String,
     pub include_web_info: bool,
+    /// `ClientPayload.WebInfo.web_sub_platform` when `include_web_info` is
+    /// enabled. Desktop web companions still advertise `Platform::WEB`.
+    pub web_sub_platform: WebSubPlatform,
     /// `ClientPayload.passive` value on login. WA Web defaults to `false` so
     /// the server delivers queued offline messages on (re)connect. Set to
     /// `true` to keep the connection passive (server holds queued messages
@@ -35,11 +40,12 @@ impl Default for ClientProfile {
 impl ClientProfile {
     pub fn web() -> Self {
         Self {
-            user_agent_platform: wa::client_payload::user_agent::Platform::Web,
+            user_agent_platform: wa::client_payload::user_agent::Platform::WEB,
             device: "Desktop".to_string(),
             os_version: "0.1.0".to_string(),
             manufacturer: String::new(),
             include_web_info: true,
+            web_sub_platform: WebSubPlatform::WEB_BROWSER,
             passive_login: false,
             phone_id: None,
             locale_language: "en".to_string(),
@@ -47,13 +53,26 @@ impl ClientProfile {
         }
     }
 
+    /// A web client running in a desktop shell.
+    ///
+    /// Unlike [`ClientProfile::windows`] and [`ClientProfile::macos`], this
+    /// keeps the user-agent platform set to `WEB` and selects the desktop shell
+    /// through `WebInfo.web_sub_platform`.
+    pub fn web_with_sub_platform(web_sub_platform: WebSubPlatform) -> Self {
+        Self {
+            web_sub_platform,
+            ..Self::web()
+        }
+    }
+
     pub fn android(os_version: impl Into<String>) -> Self {
         Self {
-            user_agent_platform: wa::client_payload::user_agent::Platform::Android,
+            user_agent_platform: wa::client_payload::user_agent::Platform::ANDROID,
             device: "Smartphone".to_string(),
             os_version: os_version.into(),
             manufacturer: String::new(),
             include_web_info: false,
+            web_sub_platform: WebSubPlatform::WEB_BROWSER,
             passive_login: false,
             phone_id: None,
             locale_language: "en".to_string(),
@@ -63,11 +82,12 @@ impl ClientProfile {
 
     pub fn smb_android(os_version: impl Into<String>) -> Self {
         Self {
-            user_agent_platform: wa::client_payload::user_agent::Platform::SmbAndroid,
+            user_agent_platform: wa::client_payload::user_agent::Platform::SMB_ANDROID,
             device: "Smartphone".to_string(),
             os_version: os_version.into(),
             manufacturer: String::new(),
             include_web_info: false,
+            web_sub_platform: WebSubPlatform::WEB_BROWSER,
             passive_login: false,
             phone_id: None,
             locale_language: "en".to_string(),
@@ -77,11 +97,12 @@ impl ClientProfile {
 
     pub fn ios(os_version: impl Into<String>) -> Self {
         Self {
-            user_agent_platform: wa::client_payload::user_agent::Platform::Ios,
+            user_agent_platform: wa::client_payload::user_agent::Platform::IOS,
             device: "iPhone".to_string(),
             os_version: os_version.into(),
             manufacturer: "Apple".to_string(),
             include_web_info: false,
+            web_sub_platform: WebSubPlatform::WEB_BROWSER,
             passive_login: false,
             phone_id: None,
             locale_language: "en".to_string(),
@@ -91,11 +112,12 @@ impl ClientProfile {
 
     pub fn macos(os_version: impl Into<String>) -> Self {
         Self {
-            user_agent_platform: wa::client_payload::user_agent::Platform::Macos,
+            user_agent_platform: wa::client_payload::user_agent::Platform::MACOS,
             device: "Desktop".to_string(),
             os_version: os_version.into(),
             manufacturer: "Apple".to_string(),
             include_web_info: false,
+            web_sub_platform: WebSubPlatform::WEB_BROWSER,
             passive_login: false,
             phone_id: None,
             locale_language: "en".to_string(),
@@ -105,11 +127,12 @@ impl ClientProfile {
 
     pub fn windows(os_version: impl Into<String>) -> Self {
         Self {
-            user_agent_platform: wa::client_payload::user_agent::Platform::Windows,
+            user_agent_platform: wa::client_payload::user_agent::Platform::WINDOWS,
             device: "Desktop".to_string(),
             os_version: os_version.into(),
             manufacturer: String::new(),
             include_web_info: false,
+            web_sub_platform: WebSubPlatform::WEB_BROWSER,
             passive_login: false,
             phone_id: None,
             locale_language: "en".to_string(),
@@ -127,12 +150,26 @@ mod tests {
         let p = ClientProfile::web();
         assert_eq!(
             p.user_agent_platform,
-            wa::client_payload::user_agent::Platform::Web
+            wa::client_payload::user_agent::Platform::WEB
         );
         assert_eq!(p.device, "Desktop");
         assert_eq!(p.os_version, "0.1.0");
         assert_eq!(p.manufacturer, "");
         assert!(p.include_web_info);
+        assert_eq!(p.web_sub_platform, WebSubPlatform::WEB_BROWSER);
+    }
+
+    #[test]
+    fn desktop_web_profile_keeps_web_user_agent() {
+        for sub_platform in [WebSubPlatform::WIN_HYBRID, WebSubPlatform::DARWIN] {
+            let p = ClientProfile::web_with_sub_platform(sub_platform);
+            assert_eq!(
+                p.user_agent_platform,
+                wa::client_payload::user_agent::Platform::WEB
+            );
+            assert!(p.include_web_info);
+            assert_eq!(p.web_sub_platform, sub_platform);
+        }
     }
 
     #[test]
@@ -140,7 +177,7 @@ mod tests {
         let p = ClientProfile::android("13");
         assert_eq!(
             p.user_agent_platform,
-            wa::client_payload::user_agent::Platform::Android
+            wa::client_payload::user_agent::Platform::ANDROID
         );
         assert_eq!(p.os_version, "13");
         assert!(!p.include_web_info);
@@ -151,7 +188,7 @@ mod tests {
         let p = ClientProfile::smb_android("14");
         assert_eq!(
             p.user_agent_platform,
-            wa::client_payload::user_agent::Platform::SmbAndroid
+            wa::client_payload::user_agent::Platform::SMB_ANDROID
         );
         assert!(!p.include_web_info);
     }
@@ -161,7 +198,7 @@ mod tests {
         let p = ClientProfile::ios("17.4");
         assert_eq!(
             p.user_agent_platform,
-            wa::client_payload::user_agent::Platform::Ios
+            wa::client_payload::user_agent::Platform::IOS
         );
         assert_eq!(p.manufacturer, "Apple");
         assert!(!p.include_web_info);

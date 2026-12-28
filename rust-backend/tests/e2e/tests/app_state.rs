@@ -1,7 +1,10 @@
+#![recursion_limit = "512"]
+
 use e2e_tests::TestClient;
 use log::info;
+use wacore::store::traits::AppSyncStore;
 use wacore::types::events::Event;
-use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::{NodeFilter, waproto::whatsapp as wa};
 
 // ─── Initial Sync Tests ─────────────────────────────────────────────
 
@@ -16,7 +19,7 @@ async fn test_initial_sync_delivers_push_name() -> anyhow::Result<()> {
     let mut client = TestClient::connect_without_push_name("e2e_as_init_sync").await?;
     client.wait_for_app_state_sync().await?;
 
-    let push_name = client.client.get_push_name();
+    let push_name = client.client.push_name();
     assert!(
         !push_name.is_empty(),
         "Push name should be set from initial critical_block sync (got empty — app state keys may be broken)"
@@ -38,13 +41,16 @@ async fn test_push_name_survives_reconnect() -> anyhow::Result<()> {
     client.wait_for_app_state_sync().await?;
 
     let name = "ReconnectTest";
-    client.client.profile().set_push_name(name).await?;
-    assert_eq!(client.client.get_push_name(), name);
+    assert!(matches!(
+        client.client.profile().set_push_name(name).await?,
+        whatsapp_rust::PushNameOutcome::Synced
+    ));
+    assert_eq!(client.client.push_name(), name);
     info!("Push name set to '{name}'");
 
     client.reconnect_and_wait().await?;
 
-    let after = client.client.get_push_name();
+    let after = client.client.push_name();
     assert_eq!(after, name, "Push name should survive reconnect");
     info!("Push name after reconnect: '{after}'");
 
@@ -62,11 +68,7 @@ async fn test_mutation_works_after_reconnect() -> anyhow::Result<()> {
     let mut client_a = TestClient::connect("e2e_as_mut_recon_a").await?;
     let client_b = TestClient::connect("e2e_as_mut_recon_b").await?;
 
-    let jid_b = client_b
-        .client
-        .get_pn()
-        .expect("B should have JID")
-        .to_non_ad();
+    let jid_b = client_b.client.pn().expect("B should have JID").to_non_ad();
 
     client_a.wait_for_app_state_sync().await?;
 
@@ -93,11 +95,7 @@ async fn test_undo_mutation_after_reconnect() -> anyhow::Result<()> {
     let mut client_a = TestClient::connect("e2e_as_undo_recon_a").await?;
     let client_b = TestClient::connect("e2e_as_undo_recon_b").await?;
 
-    let jid_b = client_b
-        .client
-        .get_pn()
-        .expect("B should have JID")
-        .to_non_ad();
+    let jid_b = client_b.client.pn().expect("B should have JID").to_non_ad();
 
     client_a.wait_for_app_state_sync().await?;
 
@@ -129,11 +127,7 @@ async fn test_cross_collection_mutations() -> anyhow::Result<()> {
     let mut client_a = TestClient::connect("e2e_as_cross_coll_a").await?;
     let client_b = TestClient::connect("e2e_as_cross_coll_b").await?;
 
-    let jid_b = client_b
-        .client
-        .get_pn()
-        .expect("B should have JID")
-        .to_non_ad();
+    let jid_b = client_b.client.pn().expect("B should have JID").to_non_ad();
 
     client_a.wait_for_app_state_sync().await?;
 
@@ -153,9 +147,10 @@ async fn test_cross_collection_mutations() -> anyhow::Result<()> {
     info!("Mute (regular_high) succeeded");
 
     // Star requires a message ID — send a message first
-    let msg = wa::Message {
-        conversation: Some("Cross-collection test".to_string()),
-        ..Default::default()
+    let msg = {
+        let mut proto_contract_fixture = wa::Message::default();
+        proto_contract_fixture.conversation = Some("Cross-collection test".to_string());
+        proto_contract_fixture
     };
     let msg_id = client_a
         .client
@@ -166,7 +161,12 @@ async fn test_cross_collection_mutations() -> anyhow::Result<()> {
     client_a
         .client
         .chat_actions()
-        .star_message(&jid_b, None, &msg_id, true)
+        .star_message(&whatsapp_rust::MessageRef::new(
+            &jid_b,
+            msg_id.clone(),
+            None,
+            true,
+        )?)
         .await?;
     info!("Star (regular_high) succeeded");
 
@@ -189,23 +189,15 @@ async fn test_star_received_message() -> anyhow::Result<()> {
     let client_a = TestClient::connect("e2e_as_star_recv_a").await?;
     let mut client_b = TestClient::connect("e2e_as_star_recv_b").await?;
 
-    let jid_a = client_a
-        .client
-        .get_pn()
-        .expect("A should have JID")
-        .to_non_ad();
-    let jid_b = client_b
-        .client
-        .get_pn()
-        .expect("B should have JID")
-        .to_non_ad();
+    let jid_b = client_b.client.pn().expect("B should have JID").to_non_ad();
 
     client_b.wait_for_app_state_sync().await?;
 
     // A sends a message to B
-    let msg = wa::Message {
-        conversation: Some("Star me from the other side!".to_string()),
-        ..Default::default()
+    let msg = {
+        let mut proto_contract_fixture = wa::Message::default();
+        proto_contract_fixture.conversation = Some("Star me from the other side!".to_string());
+        proto_contract_fixture
     };
     client_a.client.send_message(jid_b.clone(), msg).await?;
     info!("Client A sent message to B");
@@ -213,23 +205,19 @@ async fn test_star_received_message() -> anyhow::Result<()> {
     // B receives the message and extracts msg_id
     let event = client_b
         .wait_for_event(15, |e| {
-            matches!(e, Event::Message(msg, _) if msg.conversation.as_deref() == Some("Star me from the other side!"))
+            e.messages()
+                .any(|m| m.message.conversation.as_deref() == Some("Star me from the other side!"))
         })
         .await?;
 
-    let msg_id = if let Event::Message(_, info) = &*event {
-        info.id.clone()
-    } else {
-        panic!("Expected Message event");
-    };
-    info!("Client B received message with id: {msg_id}");
-
-    // B stars the message (from_me=false — B received it, didn't send it)
-    client_b
-        .client
-        .chat_actions()
-        .star_message(&jid_a, None, &msg_id, false)
-        .await?;
+    let received = event
+        .messages()
+        .find(|m| m.message.conversation.as_deref() == Some("Star me from the other side!"))
+        .expect("Expected Message event");
+    let target = whatsapp_rust::MessageRef::from_info(&received.info)?;
+    assert!(!target.from_me(), "B must star an incoming message from A");
+    let msg_id = target.id();
+    client_b.client.chat_actions().star_message(&target).await?;
     info!("Client B starred received message {msg_id} (from_me=false)");
 
     client_a.disconnect().await;
@@ -248,14 +236,13 @@ async fn test_star_received_message() -> anyhow::Result<()> {
 async fn test_multi_device_app_state_sync() -> anyhow::Result<()> {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    // Both clients use the same push_name → mock server assigns them the same phone
-    let push_name = "multidev_test_user";
-    let mut client_a1 = TestClient::connect_as("e2e_multidev_a1", push_name).await?;
-    let mut client_a2 = TestClient::connect_as("e2e_multidev_a2", push_name).await?;
+    let push_name = e2e_tests::unique_push_name("e2e_multidev");
+    let mut client_a1 = TestClient::connect_as("e2e_multidev_a1", &push_name).await?;
+    let mut client_a2 = TestClient::connect_as("e2e_multidev_a2", &push_name).await?;
 
     // Verify both devices got the same phone number
-    let phone_a1 = client_a1.client.get_pn().expect("A1 should have JID");
-    let phone_a2 = client_a2.client.get_pn().expect("A2 should have JID");
+    let phone_a1 = client_a1.client.pn().expect("A1 should have JID");
+    let phone_a2 = client_a2.client.pn().expect("A2 should have JID");
     assert_eq!(
         phone_a1.user, phone_a2.user,
         "Both devices should share the same phone number"
@@ -276,7 +263,10 @@ async fn test_multi_device_app_state_sync() -> anyhow::Result<()> {
     // Use a unique push name each run so the test is idempotent even if the
     // mock server persists push_name state across sessions (like the real server).
     let new_name = format!("MultiDev_{}", wacore::time::now_millis());
-    client_a1.client.profile().set_push_name(&new_name).await?;
+    assert!(matches!(
+        client_a1.client.profile().set_push_name(&new_name).await?,
+        whatsapp_rust::PushNameOutcome::Synced
+    ));
     info!("A1 set push name to '{new_name}'");
 
     // A2 should receive SelfPushNameUpdated via ib dirty → re-sync → critical_block patch
@@ -299,6 +289,84 @@ async fn test_multi_device_app_state_sync() -> anyhow::Result<()> {
     Ok(())
 }
 
+// ─── Recovery Tests ─────────────────────────────────────────────────
+
+/// A missing decode key must remain recoverable when the pairing session is absent.
+#[tokio::test]
+async fn test_missing_key_request_rebuilds_primary_session() -> anyhow::Result<()> {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let account = e2e_tests::unique_push_name("e2e_as_key_recovery");
+    let mut client_b = TestClient::connect_as("e2e_as_key_recovery_b", &account).await?;
+    let mut client_a = TestClient::connect_as("e2e_as_key_recovery_a", &account).await?;
+    client_b.wait_for_app_state_sync().await?;
+    client_a.wait_for_app_state_sync().await?;
+
+    let key_id = client_a
+        .backend
+        .get_latest_sync_key_id()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("initial key share did not store a sync key"))?;
+    assert!(
+        client_a.backend.remove_sync_key_for_test(&key_id).await,
+        "active sync key must exist before the simulated loss"
+    );
+
+    let primary = client_a.jid().await;
+    let sibling = client_b
+        .client
+        .pn()
+        .ok_or_else(|| anyhow::anyhow!("sibling PN missing after connect"))?;
+    assert_ne!(
+        sibling.device, 0,
+        "the sibling companion must have a non-primary device id"
+    );
+    client_a
+        .client
+        .signal()
+        .delete_sessions(std::slice::from_ref(&primary))
+        .await?;
+    assert!(
+        !client_a.client.signal().validate_session(&primary).await?,
+        "primary session must be absent before recovery"
+    );
+
+    let primary_request = client_a.client.wait_for_sent_node(
+        NodeFilter::tag("message")
+            .attr("category", "peer")
+            .attr("to", primary.to_string()),
+    );
+    let updated_name = e2e_tests::unique_push_name("key_recovery_update");
+    let outcome = client_b
+        .client
+        .profile()
+        .set_push_name(&updated_name)
+        .await?;
+    assert!(
+        matches!(outcome, whatsapp_rust::PushNameOutcome::Synced),
+        "the push-name patch must commit: {outcome:?}"
+    );
+
+    tokio::time::timeout(tokio::time::Duration::from_secs(10), primary_request)
+        .await
+        .map_err(|_| anyhow::anyhow!("missing-key recovery did not request the primary"))?
+        .map_err(|_| anyhow::anyhow!("primary request waiter was canceled"))?;
+    client_a.wait_for_sync_key(&key_id, 10).await?;
+    assert!(
+        client_a.client.signal().validate_session(&primary).await?,
+        "missing-key recovery must establish the primary session"
+    );
+    client_a
+        .wait_for_event(10, |event| {
+            matches!(event, Event::SelfPushNameUpdated(update) if update.new_name == updated_name)
+        })
+        .await?;
+
+    client_a.disconnect().await;
+    client_b.disconnect().await;
+    Ok(())
+}
+
 // ─── Stress Tests ───────────────────────────────────────────────────
 
 /// Verify that rapid successive mutations don't break version state management.
@@ -310,11 +378,7 @@ async fn test_rapid_successive_mutations() -> anyhow::Result<()> {
     let mut client_a = TestClient::connect("e2e_as_rapid_a").await?;
     let client_b = TestClient::connect("e2e_as_rapid_b").await?;
 
-    let jid_b = client_b
-        .client
-        .get_pn()
-        .expect("B should have JID")
-        .to_non_ad();
+    let jid_b = client_b.client.pn().expect("B should have JID").to_non_ad();
 
     client_a.wait_for_app_state_sync().await?;
 

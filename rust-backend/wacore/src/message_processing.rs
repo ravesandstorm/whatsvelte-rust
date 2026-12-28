@@ -96,9 +96,6 @@ pub struct CategorizedEncNodes<'a> {
     pub has_ordering_violation: bool,
 }
 
-/// Maximum retry attempts per message (matches WhatsApp Web's MAX_RETRY = 5).
-const MAX_DECRYPT_RETRIES: u8 = 5;
-
 /// Categorize the `<enc>` child nodes of a message stanza into session (1:1)
 /// and group (sender-key) buckets.
 ///
@@ -116,13 +113,9 @@ pub fn categorize_enc_nodes<'a>(enc_nodes: &[&'a Node]) -> CategorizedEncNodes<'
     let mut has_hide_fail = false;
 
     for &enc_node in enc_nodes {
-        // Parse sender retry count (WA Web: e.maybeAttrInt("count") ?? 0)
-        // Clamp to MAX_DECRYPT_RETRIES to prevent u64->u8 truncation.
-        let retry_count = enc_node
-            .attrs()
-            .optional_u64("count")
-            .map(|c| c.min(MAX_DECRYPT_RETRIES as u64) as u8)
-            .unwrap_or(0);
+        let retry_count = crate::protocol::retry::parse_sender_retry_count(
+            enc_node.attrs().optional_string("count").as_deref(),
+        );
         max_retry_count = max_retry_count.max(retry_count);
 
         // Parse decrypt-fail attribute (WA Web: e.maybeAttrString("decrypt-fail") === "hide")
@@ -150,7 +143,10 @@ pub fn categorize_enc_nodes<'a>(enc_nodes: &[&'a Node]) -> CategorizedEncNodes<'
             }
         };
 
-        let padding_version = enc_node.attrs().optional_u64("v").unwrap_or(2) as u8;
+        // An out-of-range `v` must not wrap into 3, which skips PKCS unpadding.
+        // Values that do not fit in a u8 fall back to the default of 2.
+        let padding_version =
+            u8::try_from(enc_node.attrs().optional_u64("v").unwrap_or(2)).unwrap_or(2);
 
         match EncType::from_wire(enc_type_str.as_ref()) {
             Some(et @ (EncType::PreKeyMessage | EncType::Message)) => {
@@ -238,18 +234,44 @@ pub struct DecryptedMessageResult {
     pub skdm: Option<wa::message::SenderKeyDistributionMessage>,
     /// Protocol-level messages that require special handling.
     pub protocol_message: Option<ProtocolMessageInfo>,
-    /// True if the message contains only SKDM with no user-visible content.
-    /// These should not be surfaced as user events.
-    pub is_skdm_only: bool,
-    /// True if a DeviceSentMessage wrapper was present but the sender was
-    /// not "from me" (protocol violation — should be logged as a warning).
-    pub has_invalid_dsm: bool,
+    /// Whether the message carries user-visible content or only SKDM.
+    pub content: DecryptedContent,
+    /// Whether a DeviceSentMessage wrapper, when present, was legitimate.
+    pub dsm: DsmValidity,
+}
+
+/// What a decrypted message carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecryptedContent {
+    UserVisible,
+    /// Only SKDM, no user-visible content. These should not be surfaced
+    /// as user events.
+    SkdmOnly,
+}
+
+/// Whether the DeviceSentMessage wrapper matched the sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DsmValidity {
+    Valid,
+    /// A wrapper was present but the sender was not "from me" (protocol
+    /// violation — should be logged as a warning).
+    InvalidWrapper,
+}
+
+/// Who sent a decrypted message, for wrapper validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MessageSender {
+    FromMe,
+    FromPeer,
 }
 
 /// Classify a decrypted (and decoded) plaintext message into its component parts.
 ///
 /// This is a pure function that:
-/// 1. Validates DeviceSentMessage presence against `is_from_me`
+/// 1. Validates DeviceSentMessage presence against `sender`
 /// 2. Unwraps DeviceSentMessage wrappers (self-sent message sync)
 /// 3. Extracts SKDM, protocol messages, and user content
 /// 4. Determines whether the message is SKDM-only
@@ -261,41 +283,54 @@ pub struct DecryptedMessageResult {
 pub fn process_decrypted_plaintext(
     padded_plaintext: &[u8],
     padding_version: u8,
-    is_from_me: bool,
-) -> Result<DecryptedMessageResult, anyhow::Error> {
+    sender: MessageSender,
+) -> Result<DecryptedMessageResult, crate::messages::PlaintextDecodeError> {
     let original_msg = crate::messages::decode_plaintext(padded_plaintext, padding_version)?;
 
     // Validate DSM presence against sender identity
-    let has_invalid_dsm = original_msg.device_sent_message.is_some() && !is_from_me;
+    let dsm = if original_msg.device_sent_message.is_set() && sender == MessageSender::FromPeer {
+        DsmValidity::InvalidWrapper
+    } else {
+        DsmValidity::Valid
+    };
 
     // Unwrap DeviceSentMessage wrapper
     let mut msg = crate::messages::unwrap_device_sent(original_msg);
 
     // Extract SKDM
-    let skdm = msg.sender_key_distribution_message.clone();
+    let skdm = msg.sender_key_distribution_message.as_option().cloned();
 
     // Check if SKDM-only
-    let is_skdm_only = crate::messages::is_sender_key_distribution_only(&mut msg);
+    let content = if crate::messages::is_sender_key_distribution_only(&mut msg) {
+        DecryptedContent::SkdmOnly
+    } else {
+        DecryptedContent::UserVisible
+    };
 
     // Extract protocol message info
-    let protocol_message = msg.protocol_message.as_ref().map(|pm| ProtocolMessageInfo {
-        history_sync_notification: pm.history_sync_notification.clone(),
-        app_state_sync_key_share: pm.app_state_sync_key_share.clone(),
-        peer_data_operation_request_response: pm
-            .peer_data_operation_request_response_message
-            .clone(),
-    });
+    let protocol_message = msg
+        .protocol_message
+        .as_option()
+        .map(|pm| ProtocolMessageInfo {
+            history_sync_notification: pm.history_sync_notification.as_option().cloned(),
+            app_state_sync_key_share: pm.app_state_sync_key_share.as_option().cloned(),
+            peer_data_operation_request_response: pm
+                .peer_data_operation_request_response_message
+                .as_option()
+                .cloned(),
+        });
 
     Ok(DecryptedMessageResult {
         message: msg,
         skdm,
         protocol_message,
-        is_skdm_only,
-        has_invalid_dsm,
+        content,
+        dsm,
     })
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use wacore_binary::{Attrs, Node, NodeContent, NodeValue};
@@ -433,11 +468,15 @@ mod tests {
 
     #[test]
     fn test_categorize_retry_count_clamped() {
-        let node = make_enc_node_with_attrs("msg", b"c", Some(100), None, None);
-        let nodes: Vec<&Node> = vec![&node];
+        use crate::protocol::retry::MAX_RETRY_COUNT;
 
-        let result = categorize_enc_nodes(&nodes);
-        assert_eq!(result.max_retry_count, MAX_DECRYPT_RETRIES);
+        for count in ["5", "100", "18446744073709551616"] {
+            let mut node = make_enc_node("msg", b"c");
+            node.attrs.insert("count", count);
+            let result = categorize_enc_nodes(&[&node]);
+            assert_eq!(result.max_retry_count, MAX_RETRY_COUNT, "{count}");
+            assert_eq!(result.session_enc[0].retry_count, MAX_RETRY_COUNT);
+        }
     }
 
     #[test]
@@ -474,6 +513,21 @@ mod tests {
 
         let result = categorize_enc_nodes(&nodes);
         assert_eq!(result.session_enc[0].padding_version, 2);
+    }
+
+    #[test]
+    fn out_of_range_padding_version_does_not_alias_version_3() {
+        // 259 narrows to 3 as a u8, and version 3 skips PKCS unpadding.
+        let overflow = make_enc_node_with_attrs("msg", b"cipher", None, None, Some(259));
+        let version_3 = make_enc_node_with_attrs("msg", b"cipher", None, None, Some(3));
+        let in_range = make_enc_node_with_attrs("msg", b"cipher", None, None, Some(255));
+        let group = make_enc_node_with_attrs("skmsg", b"cipher", None, None, Some(515));
+        let nodes: Vec<&Node> = vec![&overflow, &version_3, &in_range, &group];
+        let result = categorize_enc_nodes(&nodes);
+        assert_eq!(result.session_enc[0].padding_version, 2);
+        assert_eq!(result.session_enc[1].padding_version, 3);
+        assert_eq!(result.session_enc[2].padding_version, 255);
+        assert_eq!(result.group_enc[0].padding_version, 2);
     }
 
     #[test]
@@ -516,107 +570,120 @@ mod tests {
 
     #[test]
     fn test_process_decrypted_plaintext_simple() {
-        use prost::Message as ProtoMessage;
+        use waproto::protobuf::Message as ProtoMessage;
 
         // Create a simple text message
-        let msg = wa::Message {
-            conversation: Some("hello".to_string()),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hello".to_string());
+            proto
         };
         let plaintext = msg.encode_to_vec();
         let padded = crate::messages::MessageUtils::pad_message_v2(plaintext);
 
-        let result = process_decrypted_plaintext(&padded, 2, false).unwrap();
+        let result = process_decrypted_plaintext(&padded, 2, MessageSender::FromPeer).unwrap();
         assert_eq!(result.message.conversation.as_deref(), Some("hello"));
         assert!(result.skdm.is_none());
         assert!(result.protocol_message.is_none());
-        assert!(!result.is_skdm_only);
-        assert!(!result.has_invalid_dsm);
+        assert_eq!(result.content, DecryptedContent::UserVisible);
+        assert_eq!(result.dsm, DsmValidity::Valid);
     }
 
     #[test]
     fn test_process_decrypted_plaintext_with_skdm() {
-        use prost::Message as ProtoMessage;
+        use waproto::protobuf::Message as ProtoMessage;
 
-        let msg = wa::Message {
-            conversation: Some("hello".to_string()),
-            sender_key_distribution_message: Some(wa::message::SenderKeyDistributionMessage {
-                group_id: Some("group@g.us".to_string()),
-                axolotl_sender_key_distribution_message: Some(vec![1, 2, 3]),
-            }),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hello".to_string());
+            proto.sender_key_distribution_message = waproto::protobuf::MessageField::some({
+                let mut proto = wa::message::SenderKeyDistributionMessage::default();
+                proto.group_id = Some("group@g.us".to_string());
+                proto.axolotl_sender_key_distribution_message = Some(vec![1, 2, 3]);
+                proto
+            });
+            proto
         };
         let plaintext = msg.encode_to_vec();
         let padded = crate::messages::MessageUtils::pad_message_v2(plaintext);
 
-        let result = process_decrypted_plaintext(&padded, 2, false).unwrap();
+        let result = process_decrypted_plaintext(&padded, 2, MessageSender::FromPeer).unwrap();
         assert!(result.skdm.is_some());
-        assert!(!result.is_skdm_only); // has conversation content too
+        assert_eq!(result.content, DecryptedContent::UserVisible); // has conversation content too
     }
 
     #[test]
     fn test_process_decrypted_plaintext_skdm_only() {
-        use prost::Message as ProtoMessage;
+        use waproto::protobuf::Message as ProtoMessage;
 
-        let msg = wa::Message {
-            sender_key_distribution_message: Some(wa::message::SenderKeyDistributionMessage {
-                group_id: Some("group@g.us".to_string()),
-                axolotl_sender_key_distribution_message: Some(vec![1, 2, 3]),
-            }),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.sender_key_distribution_message = waproto::protobuf::MessageField::some({
+                let mut proto = wa::message::SenderKeyDistributionMessage::default();
+                proto.group_id = Some("group@g.us".to_string());
+                proto.axolotl_sender_key_distribution_message = Some(vec![1, 2, 3]);
+                proto
+            });
+            proto
         };
         let plaintext = msg.encode_to_vec();
         let padded = crate::messages::MessageUtils::pad_message_v2(plaintext);
 
-        let result = process_decrypted_plaintext(&padded, 2, false).unwrap();
+        let result = process_decrypted_plaintext(&padded, 2, MessageSender::FromPeer).unwrap();
         assert!(result.skdm.is_some());
-        assert!(result.is_skdm_only);
+        assert_eq!(result.content, DecryptedContent::SkdmOnly);
     }
 
     #[test]
     fn test_process_decrypted_plaintext_invalid_dsm() {
-        use prost::Message as ProtoMessage;
+        use waproto::protobuf::Message as ProtoMessage;
 
-        let msg = wa::Message {
-            device_sent_message: Some(Box::new(wa::message::DeviceSentMessage {
-                message: Some(Box::new(wa::Message {
-                    conversation: Some("inner".to_string()),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.device_sent_message = waproto::protobuf::MessageField::some({
+                let mut proto = wa::message::DeviceSentMessage::default();
+                proto.message = waproto::protobuf::MessageField::some({
+                    let mut proto = wa::Message::default();
+                    proto.conversation = Some("inner".to_string());
+                    proto
+                });
+                proto
+            });
+            proto
         };
         let plaintext = msg.encode_to_vec();
         let padded = crate::messages::MessageUtils::pad_message_v2(plaintext);
 
-        // is_from_me = false but DSM is present => invalid
-        let result = process_decrypted_plaintext(&padded, 2, false).unwrap();
-        assert!(result.has_invalid_dsm);
+        // FromPeer but DSM is present => invalid
+        let result = process_decrypted_plaintext(&padded, 2, MessageSender::FromPeer).unwrap();
+        assert_eq!(result.dsm, DsmValidity::InvalidWrapper);
         // The inner message should still be unwrapped
         assert_eq!(result.message.conversation.as_deref(), Some("inner"));
     }
 
     #[test]
     fn test_process_decrypted_plaintext_valid_dsm() {
-        use prost::Message as ProtoMessage;
+        use waproto::protobuf::Message as ProtoMessage;
 
-        let msg = wa::Message {
-            device_sent_message: Some(Box::new(wa::message::DeviceSentMessage {
-                message: Some(Box::new(wa::Message {
-                    conversation: Some("self-sent".to_string()),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.device_sent_message = waproto::protobuf::MessageField::some({
+                let mut proto = wa::message::DeviceSentMessage::default();
+                proto.message = waproto::protobuf::MessageField::some({
+                    let mut proto = wa::Message::default();
+                    proto.conversation = Some("self-sent".to_string());
+                    proto
+                });
+                proto
+            });
+            proto
         };
         let plaintext = msg.encode_to_vec();
         let padded = crate::messages::MessageUtils::pad_message_v2(plaintext);
 
-        // is_from_me = true and DSM is present => valid
-        let result = process_decrypted_plaintext(&padded, 2, true).unwrap();
-        assert!(!result.has_invalid_dsm);
+        // FromMe and DSM is present => valid
+        let result = process_decrypted_plaintext(&padded, 2, MessageSender::FromMe).unwrap();
+        assert_eq!(result.dsm, DsmValidity::Valid);
         assert_eq!(result.message.conversation.as_deref(), Some("self-sent"));
     }
 }

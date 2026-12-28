@@ -28,10 +28,81 @@ pub enum TokenKind {
     Double(u8, u8),
 }
 
-include!(concat!(env!("OUT_DIR"), "/token_maps.rs"));
+include!("token_maps.generated.rs");
 
+/// The table uses open addressing. Keys of up to four bytes match their
+/// padded u32 exactly. Longer keys match a two-load signature and are
+/// compared byte for byte on signature hits. A miss skips the full comparison.
+#[inline]
 pub fn index_of_token(token: &str) -> Option<TokenKind> {
-    hashify_lookup(token.as_bytes())
+    lookup_bytes(token.as_bytes())
+}
+
+#[inline(always)]
+fn decode_kind(kind: u16) -> TokenKind {
+    if kind < SINGLE_BYTE_MAX {
+        TokenKind::Single(kind as u8)
+    } else {
+        TokenKind::Double((kind >> 8) as u8 - 1, kind as u8)
+    }
+}
+
+#[inline(always)]
+fn lookup_bytes(key: &[u8]) -> Option<TokenKind> {
+    let len = key.len();
+    if len == 0 || len > MAX_TOKEN_LEN {
+        return None;
+    }
+    // Key derivation must mirror the generator. For len <= 4 the padded
+    // word IS the key (tokens are NUL-free, so padding can't collide with
+    // real bytes) and the meta tag pins the exact length; longer keys match
+    // a signature and byte-verify against the length-prefixed blob. In both
+    // loops 0 marks an empty slot (the generator rejects zero keys), so most
+    // misses stop on the first load, and a false key match — an alias across
+    // the short/long split or a signature collision — just keeps probing:
+    // the real owner may live further down the chain.
+    if len <= 4 {
+        let x = match *key {
+            [a] => a as u32,
+            [a, b] => u32::from_le_bytes([a, b, 0, 0]),
+            [a, b, c] => u32::from_le_bytes([a, b, c, 0]),
+            _ => u32::from_le_bytes([key[0], key[1], key[2], key[3]]),
+        };
+        let mut h = (x.wrapping_mul(TOK_MUL) >> TOK_SHIFT) as usize;
+        loop {
+            let k = TOK_KEYS[h];
+            if k == 0 {
+                return None;
+            }
+            if k == x {
+                let meta = TOK_META[h];
+                if (meta >> 11) as usize == len - 1 {
+                    return Some(decode_kind(meta & 0x7FF));
+                }
+            }
+            h = (h + 1) & TOK_MASK;
+        }
+    }
+    let head = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
+    let tail = u32::from_le_bytes([key[len - 4], key[len - 3], key[len - 2], key[len - 1]]);
+    let x = head.rotate_left(11) ^ tail ^ (len as u32).wrapping_mul(0x9E37_79B1);
+    let mut h = (x.wrapping_mul(TOK_MUL) >> TOK_SHIFT) as usize;
+    loop {
+        let k = TOK_KEYS[h];
+        if k == 0 {
+            return None;
+        }
+        if k == x {
+            let meta = TOK_META[h];
+            if meta >> 11 == 31 {
+                let off = TOK_OFF[h] as usize;
+                if TOK_BLOB[off] as usize == len && &TOK_BLOB[off + 1..off + 1 + len] == key {
+                    return Some(decode_kind(meta & 0x7FF));
+                }
+            }
+        }
+        h = (h + 1) & TOK_MASK;
+    }
 }
 
 pub fn get_single_token(index: u8) -> Option<&'static str> {
@@ -127,7 +198,13 @@ mod tests {
     /// `None`). Probes the length-bucketed lookup for any discriminator collision
     /// that would silently map a non-token (a JID/id) onto a token and corrupt the
     /// wire, and stays durable against future token-set edits.
+    ///
+    /// Ignored under Miri: ~3M lookups (every byte position of every token,
+    /// times 256) is minutes of interpretation for a table probe that holds no
+    /// `unsafe` and no raw pointers, so there is nothing there for the
+    /// interpreter to find.
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn lookup_matches_reference_under_byte_mutation() {
         use std::collections::HashMap;
 
@@ -151,7 +228,7 @@ mod tests {
 
         let check = |bytes: &[u8]| {
             assert_eq!(
-                hashify_lookup(bytes),
+                lookup_bytes(bytes),
                 reference.get(bytes).copied(),
                 "lookup disagrees with reference for {bytes:?}",
             );

@@ -22,14 +22,12 @@ async fn test_offline_group_notification() -> anyhow::Result<()> {
     let group_jid = client_a
         .client
         .groups()
-        .create_group(GroupCreateOptions {
-            subject: "Offline Notif Test".to_string(),
-            participants: vec![
+        .create_group(
+            GroupCreateOptions::new("Offline Notif Test").with_participants(vec![
                 GroupParticipantOptions::new(jid_b.clone()),
                 GroupParticipantOptions::new(jid_c.clone()),
-            ],
-            ..Default::default()
-        })
+            ]),
+        )
         .await?
         .metadata
         .id;
@@ -40,9 +38,8 @@ async fn test_offline_group_notification() -> anyhow::Result<()> {
     client_c.wait_for_group_notification(10).await?;
     info!("B and C received group create notification");
 
-    client_c.client.reconnect().await;
-    info!("C disconnected (will auto-reconnect)");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    client_c.go_offline().await?;
+    info!("C is offline");
 
     let add_result = client_a
         .client
@@ -60,6 +57,7 @@ async fn test_offline_group_notification() -> anyhow::Result<()> {
     info!("B received add notification (online)");
 
     // C should receive the notification after reconnecting (from offline queue)
+    client_c.come_back_online();
     client_c.wait_for_group_notification(30).await?;
     info!("C received offline group notification");
 
@@ -87,14 +85,12 @@ async fn test_mixed_offline_event_ordering() -> anyhow::Result<()> {
     let group_jid = client_a
         .client
         .groups()
-        .create_group(GroupCreateOptions {
-            subject: "Mixed Events Test".to_string(),
-            participants: vec![
+        .create_group(
+            GroupCreateOptions::new("Mixed Events Test").with_participants(vec![
                 GroupParticipantOptions::new(jid_b.clone()),
                 GroupParticipantOptions::new(jid_c.clone()),
-            ],
-            ..Default::default()
-        })
+            ]),
+        )
         .await?
         .metadata
         .id;
@@ -103,9 +99,8 @@ async fn test_mixed_offline_event_ordering() -> anyhow::Result<()> {
     client_c.wait_for_group_notification(10).await?;
     client_b.wait_for_group_notification(10).await?;
 
-    client_c.client.reconnect().await;
-    info!("C disconnected");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    client_c.go_offline().await?;
+    info!("C is offline");
 
     let text_1 = "First message while C offline";
     client_a
@@ -114,10 +109,9 @@ async fn test_mixed_offline_event_ordering() -> anyhow::Result<()> {
         .await?;
     info!("A sent first message");
 
+    // B receiving text_1 is the server-side confirmation that it was processed,
+    // so the add below is already ordered after it.
     client_b.wait_for_text(text_1, 10).await?;
-
-    // Small delay to ensure server processes sequentially
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
     // A adds D to group
     let add_result = client_a
@@ -130,8 +124,6 @@ async fn test_mixed_offline_event_ordering() -> anyhow::Result<()> {
 
     client_b.wait_for_group_notification(10).await?;
 
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
     let text_2 = "Second message after D was added";
     client_a
         .client
@@ -140,21 +132,25 @@ async fn test_mixed_offline_event_ordering() -> anyhow::Result<()> {
     info!("A sent second message");
 
     // Collect all events C receives after reconnecting
+    client_c.come_back_online();
     let mut messages_received = Vec::new();
     let mut notifications_received = 0;
     for _ in 0..5 {
         let result = client_c
             .wait_for_event(10, |e| {
-                matches!(e, Event::Message(msg, _) if msg.conversation.is_some())
+                e.messages().any(|m| m.message.conversation.is_some())
                     || matches!(e, Event::Notification(node) if node.get_attr("type").is_some_and(|v| v.as_str() == "w:gp2"))
             })
             .await;
 
         match result {
-            Ok(ref event) if let Some((msg, _)) = event.as_message() => {
-                let text = msg.conversation.clone().unwrap_or_default();
-                info!("C received message: {text}");
-                messages_received.push(text);
+            Ok(ref event) if event.as_messages().is_some() => {
+                for m in event.messages() {
+                    if let Some(text) = &m.message.conversation {
+                        info!("C received message: {text}");
+                        messages_received.push(text.clone());
+                    }
+                }
             }
             Ok(ref event) if matches!(**event, Event::Notification(_)) => {
                 info!("C received group notification");
@@ -162,6 +158,16 @@ async fn test_mixed_offline_event_ordering() -> anyhow::Result<()> {
             }
             Ok(_) => {}
             Err(_) => break,
+        }
+
+        // Exactly the three assertions below: once they can all pass there is
+        // nothing left to wait for, and the loop used to spend a final 10s
+        // timeout finding that out.
+        if messages_received.iter().any(|m| m == text_1)
+            && messages_received.iter().any(|m| m == text_2)
+            && notifications_received >= 1
+        {
+            break;
         }
     }
 
@@ -210,14 +216,12 @@ async fn test_offline_group_message_delivery() -> anyhow::Result<()> {
     let group_jid = client_a
         .client
         .groups()
-        .create_group(GroupCreateOptions {
-            subject: "Offline Group Msg Test".to_string(),
-            participants: vec![
+        .create_group(
+            GroupCreateOptions::new("Offline Group Msg Test").with_participants(vec![
                 GroupParticipantOptions::new(jid_b.clone()),
                 GroupParticipantOptions::new(jid_c.clone()),
-            ],
-            ..Default::default()
-        })
+            ]),
+        )
         .await?
         .metadata
         .id;
@@ -226,9 +230,8 @@ async fn test_offline_group_message_delivery() -> anyhow::Result<()> {
     client_b.wait_for_group_notification(10).await?;
     client_c.wait_for_group_notification(10).await?;
 
-    client_c.client.reconnect().await;
-    info!("C disconnected");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    client_c.go_offline().await?;
+    info!("C is offline");
 
     let text = "Group message while C offline";
     client_a
@@ -241,8 +244,13 @@ async fn test_offline_group_message_delivery() -> anyhow::Result<()> {
     info!("B received group message (online)");
 
     // C should receive it after reconnecting (from offline queue)
+    client_c.come_back_online();
     let event = client_c.wait_for_text(text, 30).await?;
-    if let Event::Message(msg, info) = &*event {
+    if let Some(m) = event
+        .messages()
+        .find(|m| m.message.conversation.as_deref() == Some(text))
+    {
+        let (msg, info) = (&m.message, &m.info);
         assert_eq!(msg.conversation.as_deref(), Some(text));
         assert!(info.source.is_group);
         assert_eq!(info.source.chat, group_jid);
@@ -293,16 +301,14 @@ async fn test_offline_multi_sender_group_messages() -> anyhow::Result<()> {
     let group1_jid = client_a
         .client
         .groups()
-        .create_group(GroupCreateOptions {
-            subject: "Multi-Sender Group 1".to_string(),
-            participants: vec![
+        .create_group(
+            GroupCreateOptions::new("Multi-Sender Group 1").with_participants(vec![
                 GroupParticipantOptions::new(jid_b.clone()),
                 GroupParticipantOptions::new(jid_c.clone()),
                 GroupParticipantOptions::new(jid_d.clone()),
                 GroupParticipantOptions::new(jid_e.clone()),
-            ],
-            ..Default::default()
-        })
+            ]),
+        )
         .await?
         .metadata
         .id;
@@ -311,15 +317,13 @@ async fn test_offline_multi_sender_group_messages() -> anyhow::Result<()> {
     let group2_jid = client_a
         .client
         .groups()
-        .create_group(GroupCreateOptions {
-            subject: "Multi-Sender Group 2".to_string(),
-            participants: vec![
+        .create_group(
+            GroupCreateOptions::new("Multi-Sender Group 2").with_participants(vec![
                 GroupParticipantOptions::new(jid_b.clone()),
                 GroupParticipantOptions::new(jid_c.clone()),
                 GroupParticipantOptions::new(jid_d.clone()),
-            ],
-            ..Default::default()
-        })
+            ]),
+        )
         .await?
         .metadata
         .id;
@@ -334,14 +338,12 @@ async fn test_offline_multi_sender_group_messages() -> anyhow::Result<()> {
     }
     info!("All participants received group creation notifications");
 
-    // Take C offline. We use reconnect() (NOT reconnect_and_wait()) because we
-    // need C to be offline while messages are sent. reconnect() triggers a
-    // disconnect + background auto-reconnect; the 100ms sleep gives the server
-    // time to detect the TCP close and start queuing messages for C.
-    // This is the standard offline simulation pattern used by all offline tests.
-    client_c.client.reconnect().await;
-    info!("C disconnected (will auto-reconnect)");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    // Take C offline for as long as this test needs and not a second longer:
+    // `go_offline` holds the connection down until `come_back_online`, so the
+    // sends below are queued for C as a fact rather than because they beat a
+    // backoff timer. This is the standard offline pattern in these tests.
+    client_c.go_offline().await?;
+    info!("C is offline");
 
     // Send multiple messages from multiple senders across both groups while C is offline.
     // This creates the conditions for the semaphore transition bug:
@@ -407,19 +409,24 @@ async fn test_offline_multi_sender_group_messages() -> anyhow::Result<()> {
     }
 
     info!("Sent {} messages while C offline", expected_messages.len());
+    client_c.come_back_online();
 
     // Verify B receives all messages (sanity check that sends worked)
     let mut b_received = 0;
-    for _ in 0..expected_messages.len() {
-        if client_b
-            .wait_for_event(
-                10,
-                |e| matches!(e, Event::Message(msg, _) if msg.conversation.is_some()),
-            )
+    while b_received < expected_messages.len() {
+        match client_b
+            .wait_for_event(10, |e| {
+                e.messages().any(|m| m.message.conversation.is_some())
+            })
             .await
-            .is_ok()
         {
-            b_received += 1;
+            Ok(ref event) => {
+                b_received += event
+                    .messages()
+                    .filter(|m| m.message.conversation.is_some())
+                    .count();
+            }
+            Err(_) => break,
         }
     }
     info!("B received {b_received} messages (online observer)");
@@ -437,16 +444,18 @@ async fn test_offline_multi_sender_group_messages() -> anyhow::Result<()> {
 
         let result = client_c
             .wait_for_event(timeout_secs, |e| {
-                matches!(e, Event::Message(msg, _) if msg.conversation.is_some())
+                e.messages().any(|m| m.message.conversation.is_some())
                     || matches!(e, Event::Notification(node) if node.get_attr("type").is_some_and(|v| v.as_str() == "w:gp2"))
             })
             .await;
 
         match result {
-            Ok(ref event) if let Some((msg, _)) = event.as_message() => {
-                if let Some(text) = &msg.conversation {
-                    info!("C received: {text}");
-                    received_texts.insert(text.clone());
+            Ok(ref event) if event.as_messages().is_some() => {
+                for m in event.messages() {
+                    if let Some(text) = &m.message.conversation {
+                        info!("C received: {text}");
+                        received_texts.insert(text.clone());
+                    }
                 }
             }
             Ok(ref event) if matches!(**event, Event::Notification(_)) => {}

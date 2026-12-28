@@ -12,8 +12,9 @@ use log::info;
 use std::io::Read as _;
 use wacore::types::events::Event;
 use whatsapp_rust::Jid;
-use whatsapp_rust::client::MemoryDiagnostics;
+use whatsapp_rust::client::MemoryReport;
 use whatsapp_rust::features::{GroupCreateOptions, GroupParticipantOptions};
+use whatsapp_rust::waproto::protobuf::MessageField as ProtoMessageField;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 /// Read an env var as usize, falling back to the given default.
@@ -45,27 +46,28 @@ fn rss_kib() -> usize {
 #[derive(Debug, Clone)]
 struct Snapshot {
     round: usize,
-    diag: MemoryDiagnostics,
+    diag: MemoryReport,
     rss_kib: usize,
     #[cfg(feature = "dhat-heap")]
     heap_bytes: usize,
 }
 
 async fn snapshot(label: &str, round: usize, client: &whatsapp_rust::client::Client) -> Snapshot {
-    let diag = client.memory_diagnostics().await;
+    let diag = client.memory_report().await;
     let rss = rss_kib();
     #[cfg(feature = "dhat-heap")]
     let heap_bytes = dhat::HeapStats::get().curr_bytes;
 
     info!(
-        "[round {round:>4}] {label} | RSS={rss}K | bounded(recent_msg={},session_locks={},chat_lanes={},device_reg={}) | unbounded(signal_sess={},signal_id={},signal_sk={},resp_waiters={},pending_retries={},presence_subs={},app_state_kr={},app_state_sync={})",
-        diag.recent_messages,
+        "[round {round:>4}] {label} | RSS={rss}K | est_heap={}B | bounded(recent_msg={},session_locks={},chat_lanes={},device_reg={}) | unbounded(signal_sess={},signal_id={},signal_sk={},resp_waiters={},pending_retries={},presence_subs={},app_state_kr={},app_state_sync={})",
+        diag.total_estimated_bytes(),
+        diag.recent_messages.entries,
         diag.session_locks,
         diag.chat_lanes,
-        diag.device_registry_cache,
-        diag.signal_cache_sessions,
-        diag.signal_cache_identities,
-        diag.signal_cache_sender_keys,
+        diag.device_registry_cache.entries,
+        diag.signal_sessions.entries,
+        diag.signal_identities.entries,
+        diag.signal_sender_keys.entries,
         diag.response_waiters,
         diag.pending_retries,
         diag.presence_subscriptions,
@@ -93,64 +95,23 @@ fn analyze_growth(label: &str, snapshots: &[Snapshot]) {
         first.round, last.round
     );
 
-    // Unbounded collections: must not grow beyond a small constant
-    let checks: Vec<(&str, usize, usize)> = vec![
-        (
-            "response_waiters",
-            first.diag.response_waiters,
-            last.diag.response_waiters,
-        ),
-        (
-            "node_waiters",
-            first.diag.node_waiters,
-            last.diag.node_waiters,
-        ),
-        (
-            "pending_retries",
-            first.diag.pending_retries,
-            last.diag.pending_retries,
-        ),
-        (
-            "presence_subscriptions",
-            first.diag.presence_subscriptions,
-            last.diag.presence_subscriptions,
-        ),
-        (
-            "app_state_key_requests",
-            first.diag.app_state_key_requests,
-            last.diag.app_state_key_requests,
-        ),
-        (
-            "app_state_syncing",
-            first.diag.app_state_syncing,
-            last.diag.app_state_syncing,
-        ),
-        (
-            "signal_sessions",
-            first.diag.signal_cache_sessions,
-            last.diag.signal_cache_sessions,
-        ),
-        (
-            "signal_identities",
-            first.diag.signal_cache_identities,
-            last.diag.signal_cache_identities,
-        ),
-        (
-            "signal_sender_keys",
-            first.diag.signal_cache_sender_keys,
-            last.diag.signal_cache_sender_keys,
-        ),
-        (
-            "chatstate_handlers",
-            first.diag.chatstate_handlers,
-            last.diag.chatstate_handlers,
-        ),
-        (
-            "custom_enc_handlers",
-            first.diag.custom_enc_handlers,
-            last.diag.custom_enc_handlers,
-        ),
-    ];
+    // Unbounded collections: must not grow beyond a small constant. The list
+    // comes from the report itself, so a collection added there is checked
+    // here without anyone editing this test.
+    let last_counts = last.diag.unbounded_counts();
+    let checks: Vec<(&str, usize, usize)> = first
+        .diag
+        .unbounded_counts()
+        .into_iter()
+        .zip(last_counts)
+        .map(|((name, first_val), (last_name, last_val))| {
+            assert_eq!(
+                name, last_name,
+                "unbounded_counts() must be stable in order"
+            );
+            (name, first_val as usize, last_val as usize)
+        })
+        .collect();
 
     let mut warnings = Vec::new();
     for (name, first_val, last_val) in &checks {
@@ -179,8 +140,8 @@ fn analyze_growth(label: &str, snapshots: &[Snapshot]) {
     let bounded = [
         (
             "recent_messages",
-            first.diag.recent_messages,
-            last.diag.recent_messages,
+            first.diag.recent_messages.entries,
+            last.diag.recent_messages.entries,
         ),
         (
             "session_locks",
@@ -190,14 +151,27 @@ fn analyze_growth(label: &str, snapshots: &[Snapshot]) {
         ("chat_lanes", first.diag.chat_lanes, last.diag.chat_lanes),
         (
             "device_registry_cache",
-            first.diag.device_registry_cache,
-            last.diag.device_registry_cache,
+            first.diag.device_registry_cache.entries,
+            last.diag.device_registry_cache.entries,
         ),
-        ("group_cache", first.diag.group_cache, last.diag.group_cache),
+        (
+            "group_cache",
+            first.diag.group_cache.entries,
+            last.diag.group_cache.entries,
+        ),
     ];
     info!("  Bounded caches:");
     for (name, fv, lv) in &bounded {
         info!("    {name}: {fv} -> {lv}");
+    }
+
+    #[cfg(feature = "dhat-heap")]
+    {
+        let heap_delta = last.heap_bytes as i128 - first.heap_bytes as i128;
+        info!(
+            "  Tracked heap: {}B -> {}B (delta: {heap_delta:+}B)",
+            first.heap_bytes, last.heap_bytes
+        );
     }
 
     // RSS growth: warn if RSS grew more than 50 MiB (not a hard fail, just FYI)
@@ -231,21 +205,24 @@ fn analyze_growth(label: &str, snapshots: &[Snapshot]) {
 }
 
 fn make_text_msg(text: &str) -> wa::Message {
-    wa::Message {
-        conversation: Some(text.to_string()),
-        ..Default::default()
+    {
+        let mut proto_contract_fixture = wa::Message::default();
+        proto_contract_fixture.conversation = Some(text.to_string());
+        proto_contract_fixture
     }
 }
 
 /// Build a larger message (~2KB) with extended text to stress the recent_messages cache.
 fn make_large_msg(round: usize) -> wa::Message {
     let body = format!("large-msg-r{round}-{}", "X".repeat(2000));
-    wa::Message {
-        extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-            text: Some(body),
-            ..Default::default()
-        })),
-        ..Default::default()
+    {
+        let mut proto_contract_fixture = wa::Message::default();
+        proto_contract_fixture.extended_text_message = ProtoMessageField::some({
+            let mut proto_contract_fixture = wa::message::ExtendedTextMessage::default();
+            proto_contract_fixture.text = Some(body);
+            proto_contract_fixture
+        });
+        proto_contract_fixture
     }
 }
 
@@ -259,16 +236,16 @@ async fn send_and_recv(
     sender.client.send_message(to.clone(), msg).await?;
     let t = expected_text.to_string();
     receiver
-        .wait_for_event(30, move |e| match e {
-            Event::Message(msg, _) => {
+        .wait_for_event(30, move |e| {
+            e.messages().any(|m| {
+                let msg = &m.message;
                 msg.conversation.as_deref() == Some(t.as_str())
                     || msg
                         .extended_text_message
-                        .as_ref()
+                        .as_option()
                         .and_then(|ext| ext.text.as_deref())
                         .is_some_and(|txt| txt.starts_with(&t))
-            }
-            _ => false,
+            })
         })
         .await?;
     Ok(())
@@ -282,16 +259,17 @@ async fn wait_for_group_msg(
     let gid = group_jid.clone();
     let text = expected_text.to_string();
     client
-        .wait_for_event(30, move |e| match e {
-            Event::Message(msg, info) if info.source.chat == gid => {
-                msg.conversation.as_deref() == Some(text.as_str())
-                    || msg
-                        .extended_text_message
-                        .as_ref()
-                        .and_then(|ext| ext.text.as_deref())
-                        .is_some_and(|txt| txt.starts_with(&text))
-            }
-            _ => false,
+        .wait_for_event(30, move |e| {
+            e.messages().any(|m| {
+                let (msg, info) = (&m.message, &m.info);
+                info.source.chat == gid
+                    && (msg.conversation.as_deref() == Some(text.as_str())
+                        || msg
+                            .extended_text_message
+                            .as_option()
+                            .and_then(|ext| ext.text.as_deref())
+                            .is_some_and(|txt| txt.starts_with(&text)))
+            })
         })
         .await?;
     Ok(())
@@ -312,8 +290,8 @@ async fn test_heavy_dm_soak() -> anyhow::Result<()> {
     let mut client_a = TestClient::connect("soak2_dm_a").await?;
     let mut client_b = TestClient::connect("soak2_dm_b").await?;
 
-    let jid_a = client_a.client.get_pn().expect("A JID").to_non_ad();
-    let jid_b = client_b.client.get_pn().expect("B JID").to_non_ad();
+    let jid_a = client_a.client.pn().expect("A JID").to_non_ad();
+    let jid_b = client_b.client.pn().expect("B JID").to_non_ad();
 
     // Warm-up
     for i in 0..5 {
@@ -374,21 +352,19 @@ async fn test_heavy_group_soak() -> anyhow::Result<()> {
     let mut client_b = TestClient::connect("soak2_grp_b").await?;
     let mut client_c = TestClient::connect("soak2_grp_c").await?;
 
-    let jid_b = client_b.client.get_pn().expect("B JID").to_non_ad();
-    let jid_c = client_c.client.get_pn().expect("C JID").to_non_ad();
+    let jid_b = client_b.client.pn().expect("B JID").to_non_ad();
+    let jid_c = client_c.client.pn().expect("C JID").to_non_ad();
 
     // Create group 1: A + B + C
     let g1 = client_a
         .client
         .groups()
-        .create_group(GroupCreateOptions {
-            subject: "Soak Group 1".to_string(),
-            participants: vec![
+        .create_group(
+            GroupCreateOptions::new("Soak Group 1").with_participants(vec![
                 GroupParticipantOptions::new(jid_b.clone()),
                 GroupParticipantOptions::new(jid_c.clone()),
-            ],
-            ..Default::default()
-        })
+            ]),
+        )
         .await?
         .metadata
         .id;
@@ -407,11 +383,10 @@ async fn test_heavy_group_soak() -> anyhow::Result<()> {
     let g2 = client_a
         .client
         .groups()
-        .create_group(GroupCreateOptions {
-            subject: "Soak Group 2".to_string(),
-            participants: vec![GroupParticipantOptions::new(jid_b.clone())],
-            ..Default::default()
-        })
+        .create_group(
+            GroupCreateOptions::new("Soak Group 2")
+                .with_participant(GroupParticipantOptions::new(jid_b.clone())),
+        )
         .await?
         .metadata
         .id;
@@ -518,22 +493,20 @@ async fn test_heavy_mixed_soak() -> anyhow::Result<()> {
     let mut client_b = TestClient::connect("soak2_mix_b").await?;
     let mut client_c = TestClient::connect("soak2_mix_c").await?;
 
-    let jid_a = client_a.client.get_pn().expect("A JID").to_non_ad();
-    let jid_b = client_b.client.get_pn().expect("B JID").to_non_ad();
-    let jid_c = client_c.client.get_pn().expect("C JID").to_non_ad();
+    let jid_a = client_a.client.pn().expect("A JID").to_non_ad();
+    let jid_b = client_b.client.pn().expect("B JID").to_non_ad();
+    let jid_c = client_c.client.pn().expect("C JID").to_non_ad();
 
     // Create group
     let group_jid = client_a
         .client
         .groups()
-        .create_group(GroupCreateOptions {
-            subject: "Soak Mixed Group".to_string(),
-            participants: vec![
+        .create_group(
+            GroupCreateOptions::new("Soak Mixed Group").with_participants(vec![
                 GroupParticipantOptions::new(jid_b.clone()),
                 GroupParticipantOptions::new(jid_c.clone()),
-            ],
-            ..Default::default()
-        })
+            ]),
+        )
         .await?
         .metadata
         .id;
@@ -664,7 +637,7 @@ async fn test_many_peers_soak() -> anyhow::Result<()> {
     let mut peer_jids: Vec<Jid> = Vec::new();
     for i in 0..num_peers {
         let peer = TestClient::connect(&format!("soak2_peers_p{i}")).await?;
-        let jid = peer.client.get_pn().expect("peer JID").to_non_ad();
+        let jid = peer.client.pn().expect("peer JID").to_non_ad();
         peer_jids.push(jid);
         peers.push(peer);
     }
@@ -732,8 +705,8 @@ async fn test_heavy_reconnect_soak() -> anyhow::Result<()> {
     let mut client_a = TestClient::connect("soak2_recon_a").await?;
     let mut client_b = TestClient::connect("soak2_recon_b").await?;
 
-    let jid_a = client_a.client.get_pn().expect("A JID").to_non_ad();
-    let jid_b = client_b.client.get_pn().expect("B JID").to_non_ad();
+    let jid_a = client_a.client.pn().expect("A JID").to_non_ad();
+    let jid_b = client_b.client.pn().expect("B JID").to_non_ad();
 
     let mut snaps: Vec<Snapshot> = Vec::new();
     snaps.push(snapshot("A-recon", 0, &client_a.client).await);

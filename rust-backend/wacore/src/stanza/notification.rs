@@ -15,12 +15,13 @@ use wacore_binary::Node;
 /// Extract a notification timestamp from a node's `t` attribute.
 ///
 /// Parses the `t` attribute as a Unix timestamp (seconds) and converts to
-/// a `chrono::DateTime<Utc>`. Falls back to `crate::time::now_utc()` if the attribute
+/// a [`crate::time::Timestamp`]. Falls back to `crate::time::now_utc()` if the attribute
 /// is missing or cannot be parsed.
-pub fn notification_timestamp(node: &Node) -> chrono::DateTime<chrono::Utc> {
+pub fn notification_timestamp(node: &Node) -> crate::time::Timestamp {
     node.attrs()
         .optional_u64("t")
-        .and_then(|t| crate::time::from_secs(t as i64))
+        .and_then(|t| i64::try_from(t).ok())
+        .and_then(crate::time::from_secs)
         .unwrap_or_else(crate::time::now_utc)
 }
 
@@ -35,13 +36,15 @@ pub fn notification_timestamp(node: &Node) -> chrono::DateTime<chrono::Utc> {
 pub fn parse_disappearing_mode(node: &Node) -> Option<(u32, u64)> {
     let dm_node = node.get_optional_child("disappearing_mode")?;
     let mut dm_attrs = dm_node.attrs();
+    // Read through the numeric accessors, the way `notification_timestamp`
+    // above already does, instead of handing a `Cow<str>` back to the call site
+    // to parse: same work, one less place that has to know the attribute is a
+    // number.
     let duration = dm_attrs
-        .optional_string("duration")
-        .and_then(|s| s.parse::<u32>().ok())
+        .optional_u64("duration")
+        .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0);
-    let setting_timestamp = dm_attrs
-        .optional_string("t")
-        .and_then(|s| s.parse::<u64>().ok())?;
+    let setting_timestamp = dm_attrs.optional_u64("t")?;
     Some((duration, setting_timestamp))
 }
 
@@ -56,7 +59,7 @@ mod tests {
             .attr("t", "1773519041")
             .build();
         let ts = notification_timestamp(&node);
-        assert_eq!(ts.timestamp(), 1773519041);
+        assert_eq!(ts.as_secs(), 1773519041);
     }
 
     #[test]
@@ -65,7 +68,7 @@ mod tests {
         let ts = notification_timestamp(&node);
         // Should fall back to approximately now
         let now = crate::time::now_secs();
-        assert!((ts.timestamp() - now).abs() < 2);
+        assert!((ts.as_secs() - now).abs() < 2);
     }
 
     #[test]

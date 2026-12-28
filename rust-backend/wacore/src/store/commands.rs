@@ -1,15 +1,25 @@
 use crate::client_profile::ClientProfile;
+use crate::libsignal::protocol::KeyPair;
 use crate::store::Device;
 use crate::store::device::{CachedServerCertChain, DevicePropsOverride};
+use crate::types::byte_roles::{AdvSecretKey, NctSalt, SignedPreKeySignature};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
 
-#[derive(Debug, Clone)]
+// Debug is hand-written below: `KeyPair` deliberately omits `Debug` (its
+// private key must never format into logs), so the enum cannot derive it.
+#[derive(Clone)]
 pub enum DeviceCommand {
     SetId(Option<Jid>),
+    SetMobileSessionBinding(crate::store::MobileSessionBinding),
+    CompleteMobileRegistration {
+        binding: crate::store::MobileSessionBinding,
+        pn: Jid,
+        lid: Option<Jid>,
+    },
     SetLid(Option<Jid>),
     SetPushName(String),
-    SetAccount(Option<wa::AdvSignedDeviceIdentity>),
+    SetAccount(Option<wa::ADVSignedDeviceIdentity>),
     SetAppVersion((u32, u32, u32)),
     SetDeviceProps(DevicePropsOverride),
     SetClientProfile(ClientProfile),
@@ -22,9 +32,10 @@ pub enum DeviceCommand {
         next_pre_key_id: u32,
         first_unupload_pre_key_id: u32,
     },
-    SetAdvSecretKey([u8; 32]),
-    SetNctSalt(Option<Vec<u8>>),
-    SetNctSaltFromHistorySync(Vec<u8>),
+    SetAdvSecretKey(AdvSecretKey),
+    SetNctSalt(Option<NctSalt>),
+    SetNctSaltFromHistorySync(NctSalt),
+    SetStatusPrivacy(wa::sync_action_value::StatusPrivacyAction),
     /// Cache the server cert chain extracted from a successful XX (or
     /// XX-fallback) handshake. Enables Noise IK on the next connect.
     SetServerCertChain(CachedServerCertChain),
@@ -34,10 +45,111 @@ pub enum DeviceCommand {
     ClearServerCertChain,
     /// Bump the persisted `lc` (login counter) ahead of a login payload.
     IncrementLoginCounter,
+    /// Set the account's 1:1-LID-migrated state. Runtime paths only ever set
+    /// `true`, like WA Web's `WAIsAccountLidFieldMigrated` pref; `false` is
+    /// reserved for pair-success, where a fresh pairing must not inherit the
+    /// previous account's migration state.
+    SetLidMigrated(bool),
+    /// Record or withdraw the server's `<ib><client_expiration>` deadline for
+    /// the running build. Decided by [`crate::store::device::ServerClientExpiration::decide`];
+    /// this command only stores what that returned.
+    SetServerClientExpiration(Option<crate::store::device::ServerClientExpiration>),
+    /// Install a freshly rotated signed pre-key (WA Web `RotateKeyJob`). Sets
+    /// the current key trio and stamps the rotation clock in one command so the
+    /// key and its cadence baseline can never be observed split.
+    SetSignedPreKey {
+        key_pair: KeyPair,
+        id: u32,
+        signature: SignedPreKeySignature,
+        rotation_ms: i64,
+    },
+    /// Seed the rotation cadence baseline without touching the key. Used once
+    /// for devices upgraded in with `last_signed_pre_key_rotation_ms == 0`, so
+    /// the first rotation is scheduled a full interval out rather than firing
+    /// immediately on the next connect.
+    SetSignedPreKeyRotationBaseline(i64),
+    /// Set whether `readreceipts` privacy is `none`. `true` routes DM
+    /// read/played receipts through the `*-self` types.
+    SetReadReceiptsDisabled(bool),
+}
+
+impl std::fmt::Debug for DeviceCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CompleteMobileRegistration { .. } => {
+                f.write_str("CompleteMobileRegistration([REDACTED])")
+            }
+            Self::SetMobileSessionBinding(_) => f.write_str("SetMobileSessionBinding([REDACTED])"),
+            Self::SetId(v) => f.debug_tuple("SetId").field(v).finish(),
+            Self::SetLid(v) => f.debug_tuple("SetLid").field(v).finish(),
+            Self::SetPushName(v) => f.debug_tuple("SetPushName").field(v).finish(),
+            Self::SetAccount(v) => f.debug_tuple("SetAccount").field(v).finish(),
+            Self::SetAppVersion(v) => f.debug_tuple("SetAppVersion").field(v).finish(),
+            Self::SetDeviceProps(v) => f.debug_tuple("SetDeviceProps").field(v).finish(),
+            Self::SetClientProfile(v) => f.debug_tuple("SetClientProfile").field(v).finish(),
+            Self::SetPropsHash(v) => f.debug_tuple("SetPropsHash").field(v).finish(),
+            Self::SetPreKeyWatermarks {
+                next_pre_key_id,
+                first_unupload_pre_key_id,
+            } => f
+                .debug_struct("SetPreKeyWatermarks")
+                .field("next_pre_key_id", next_pre_key_id)
+                .field("first_unupload_pre_key_id", first_unupload_pre_key_id)
+                .finish(),
+            Self::SetAdvSecretKey(_) => f.write_str("SetAdvSecretKey(..)"),
+            Self::SetNctSalt(v) => f.debug_tuple("SetNctSalt").field(v).finish(),
+            Self::SetNctSaltFromHistorySync(v) => {
+                f.debug_tuple("SetNctSaltFromHistorySync").field(v).finish()
+            }
+            Self::SetStatusPrivacy(_) => f.write_str("SetStatusPrivacy(..)"),
+            Self::SetServerCertChain(v) => f.debug_tuple("SetServerCertChain").field(v).finish(),
+            Self::ClearServerCertChain => f.write_str("ClearServerCertChain"),
+            Self::IncrementLoginCounter => f.write_str("IncrementLoginCounter"),
+            Self::SetLidMigrated(v) => f.debug_tuple("SetLidMigrated").field(v).finish(),
+            Self::SetServerClientExpiration(v) => {
+                f.debug_tuple("SetServerClientExpiration").field(v).finish()
+            }
+            // Redact key material; only the id and cadence stamp are logged.
+            Self::SetSignedPreKey {
+                id, rotation_ms, ..
+            } => f
+                .debug_struct("SetSignedPreKey")
+                .field("id", id)
+                .field("rotation_ms", rotation_ms)
+                .finish_non_exhaustive(),
+            Self::SetSignedPreKeyRotationBaseline(v) => f
+                .debug_tuple("SetSignedPreKeyRotationBaseline")
+                .field(v)
+                .finish(),
+            Self::SetReadReceiptsDisabled(v) => {
+                f.debug_tuple("SetReadReceiptsDisabled").field(v).finish()
+            }
+        }
+    }
 }
 
 pub fn apply_command_to_device(device: &mut Device, command: DeviceCommand) {
+    apply_command_with_clock(device, command, crate::time::now_millis);
+}
+
+pub fn apply_command_to_device_at(device: &mut Device, command: DeviceCommand, now_millis: i64) {
+    apply_command_with_clock(device, command, || now_millis);
+}
+
+fn apply_command_with_clock(
+    device: &mut Device,
+    command: DeviceCommand,
+    now: impl FnOnce() -> i64,
+) {
     match command {
+        DeviceCommand::CompleteMobileRegistration { binding, pn, lid } => {
+            device.mobile_session = Some(std::sync::Arc::new(binding));
+            device.pn = Some(pn);
+            device.lid = lid;
+        }
+        DeviceCommand::SetMobileSessionBinding(binding) => {
+            device.mobile_session = Some(std::sync::Arc::new(binding));
+        }
         DeviceCommand::SetId(id) => {
             device.pn = id;
         }
@@ -54,13 +166,16 @@ pub fn apply_command_to_device(device: &mut Device, command: DeviceCommand) {
             device.app_version_primary = p;
             device.app_version_secondary = s;
             device.app_version_tertiary = t;
-            device.app_version_last_fetched_ms = crate::time::now_millis();
+            device.app_version_last_fetched_ms = now();
         }
         DeviceCommand::SetDeviceProps(override_) => {
             device.set_device_props(override_);
         }
         DeviceCommand::SetClientProfile(profile) => {
             device.set_client_profile(profile);
+        }
+        DeviceCommand::SetServerClientExpiration(expiration) => {
+            device.server_client_expiration = expiration;
         }
         DeviceCommand::SetPropsHash(hash) => {
             device.props_hash = hash;
@@ -84,6 +199,9 @@ pub fn apply_command_to_device(device: &mut Device, command: DeviceCommand) {
                 device.nct_salt = Some(salt);
             }
         }
+        DeviceCommand::SetStatusPrivacy(action) => {
+            device.status_privacy = Some(std::sync::Arc::new(action));
+        }
         DeviceCommand::SetServerCertChain(chain) => {
             device.server_cert_chain = Some(chain);
         }
@@ -92,6 +210,26 @@ pub fn apply_command_to_device(device: &mut Device, command: DeviceCommand) {
         }
         DeviceCommand::IncrementLoginCounter => {
             device.login_counter = device.login_counter.saturating_add(1);
+        }
+        DeviceCommand::SetLidMigrated(migrated) => {
+            device.lid_migrated = migrated;
+        }
+        DeviceCommand::SetSignedPreKey {
+            key_pair,
+            id,
+            signature,
+            rotation_ms,
+        } => {
+            device.signed_pre_key = key_pair;
+            device.signed_pre_key_id = id;
+            device.signed_pre_key_signature = signature;
+            device.last_signed_pre_key_rotation_ms = rotation_ms;
+        }
+        DeviceCommand::SetSignedPreKeyRotationBaseline(rotation_ms) => {
+            device.last_signed_pre_key_rotation_ms = rotation_ms;
+        }
+        DeviceCommand::SetReadReceiptsDisabled(v) => {
+            device.read_receipts_disabled = v;
         }
     }
 }
@@ -105,15 +243,16 @@ mod tests {
     fn dummy_chain() -> CachedServerCertChain {
         CachedServerCertChain {
             intermediate: CachedNoiseCert {
-                key: [0x11; 32],
+                key: crate::types::byte_roles::NoiseCertKey::from_bytes([0x11; 32]),
                 not_before: 1_700_000_000,
                 not_after: 1_900_000_000,
             },
             leaf: CachedNoiseCert {
-                key: [0x22; 32],
+                key: crate::types::byte_roles::NoiseCertKey::from_bytes([0x22; 32]),
                 not_before: 1_700_000_100,
                 not_after: 1_899_999_900,
             },
+            signature_verified: false,
         }
     }
 
@@ -162,7 +301,7 @@ mod tests {
     #[test]
     fn test_history_sync_salt_backfills_when_no_syncd_mutation_was_seen() {
         let mut device = Device::new();
-        let salt = vec![1, 2, 3, 4];
+        let salt = crate::types::byte_roles::NctSalt::from_vec(vec![1, 2, 3, 4]);
 
         apply_command_to_device(
             &mut device,
@@ -180,7 +319,9 @@ mod tests {
         apply_command_to_device(&mut device, DeviceCommand::SetNctSalt(None));
         apply_command_to_device(
             &mut device,
-            DeviceCommand::SetNctSaltFromHistorySync(vec![9, 9, 9]),
+            DeviceCommand::SetNctSaltFromHistorySync(crate::types::byte_roles::NctSalt::from_vec(
+                vec![9, 9, 9],
+            )),
         );
 
         assert_eq!(device.nct_salt, None);
@@ -190,7 +331,7 @@ mod tests {
     #[test]
     fn test_history_sync_salt_does_not_overwrite_syncd_value() {
         let mut device = Device::new();
-        let syncd_salt = vec![7, 8, 9];
+        let syncd_salt = crate::types::byte_roles::NctSalt::from_vec(vec![7, 8, 9]);
 
         apply_command_to_device(
             &mut device,
@@ -198,7 +339,9 @@ mod tests {
         );
         apply_command_to_device(
             &mut device,
-            DeviceCommand::SetNctSaltFromHistorySync(vec![1, 2, 3]),
+            DeviceCommand::SetNctSaltFromHistorySync(crate::types::byte_roles::NctSalt::from_vec(
+                vec![1, 2, 3],
+            )),
         );
 
         assert_eq!(device.nct_salt, Some(syncd_salt));
@@ -220,12 +363,158 @@ mod tests {
     }
 
     #[test]
+    fn set_lid_migrated_roundtrips() {
+        let mut device = Device::new();
+        assert!(!device.lid_migrated);
+
+        apply_command_to_device(&mut device, DeviceCommand::SetLidMigrated(true));
+        assert!(device.lid_migrated);
+
+        // Reset happens only at pair time, so a fresh pairing does not
+        // inherit the previous account's migration state.
+        apply_command_to_device(&mut device, DeviceCommand::SetLidMigrated(false));
+        assert!(!device.lid_migrated);
+    }
+
+    #[test]
+    fn set_signed_pre_key_rotates_trio_and_stamps_clock() {
+        use crate::libsignal::protocol::KeyPair;
+
+        let mut device = Device::new();
+        let old_kp_bytes = device.signed_pre_key.public_key.public_key_bytes().to_vec();
+        let old_id = device.signed_pre_key_id;
+
+        let new_kp = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        let new_pub = new_kp.public_key.public_key_bytes().to_vec();
+        let sig = crate::types::byte_roles::SignedPreKeySignature::from_bytes([7u8; 64]);
+
+        apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetSignedPreKey {
+                key_pair: new_kp,
+                id: old_id + 1,
+                signature: sig,
+                rotation_ms: 1_234,
+            },
+        );
+
+        assert_ne!(
+            device.signed_pre_key.public_key.public_key_bytes().to_vec(),
+            old_kp_bytes
+        );
+        assert_eq!(
+            device.signed_pre_key.public_key.public_key_bytes(),
+            &new_pub[..]
+        );
+        assert_eq!(device.signed_pre_key_id, old_id + 1);
+        assert_eq!(device.signed_pre_key_signature, sig);
+        assert_eq!(device.last_signed_pre_key_rotation_ms, 1_234);
+    }
+
+    #[test]
+    fn set_rotation_baseline_leaves_key_untouched() {
+        let mut device = Device::new();
+        let key_before = device.signed_pre_key.public_key.public_key_bytes().to_vec();
+        let id_before = device.signed_pre_key_id;
+        let sig_before = device.signed_pre_key_signature;
+
+        apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetSignedPreKeyRotationBaseline(9_999),
+        );
+
+        assert_eq!(device.last_signed_pre_key_rotation_ms, 9_999);
+        assert_eq!(
+            device.signed_pre_key.public_key.public_key_bytes().to_vec(),
+            key_before
+        );
+        assert_eq!(device.signed_pre_key_id, id_before);
+        assert_eq!(device.signed_pre_key_signature, sig_before);
+    }
+
+    #[test]
+    fn set_read_receipts_disabled_flips_field() {
+        let mut device = Device::new();
+        assert!(!device.read_receipts_disabled);
+
+        apply_command_to_device(&mut device, DeviceCommand::SetReadReceiptsDisabled(true));
+        assert!(device.read_receipts_disabled);
+
+        apply_command_to_device(&mut device, DeviceCommand::SetReadReceiptsDisabled(false));
+        assert!(!device.read_receipts_disabled);
+    }
+
+    #[test]
+    fn link_preview_settings_ignore_older_writes() {
+        use crate::store::StoredLinkPreviewSettings;
+        let mut settings = StoredLinkPreviewSettings::default();
+        assert_eq!(settings.disabled, None);
+        assert_eq!(settings.primary_link_preview_support(), None);
+
+        assert!(settings.record_link_previews_disabled(true, 1_700_000_000_000));
+        assert_eq!(settings.disabled, Some(true));
+
+        // A replayed older write must not regress the newer choice.
+        assert!(!settings.record_link_previews_disabled(false, 1_699_827_200_000));
+        assert_eq!(settings.disabled, Some(true));
+
+        assert!(settings.record_link_previews_disabled(false, 1_700_172_800_000));
+        assert_eq!(settings.disabled, Some(false));
+
+        assert!(settings.record_primary_link_preview_flags(true, true, 1_700_864_000_000));
+        assert_eq!(settings.primary_link_preview_support(), Some((true, true)));
+        assert!(!settings.record_primary_link_preview_flags(true, false, 1_700_172_800_000));
+        assert_eq!(settings.primary_link_preview_support(), Some((true, true)));
+    }
+
+    #[test]
+    fn status_privacy_survives_device_serde_and_legacy_records() {
+        use wa::sync_action_value::status_privacy_action::{CustomList, StatusDistributionMode};
+        use waproto::whatsapp as wa;
+
+        let mut device = Device::new();
+        let action = {
+            let mut proto = wa::sync_action_value::StatusPrivacyAction::default();
+            proto.mode = Some(StatusDistributionMode::CUSTOM_LIST.into());
+            proto.modes = vec![StatusDistributionMode::CLOSE_FRIENDS.into()];
+            proto.user_jid = vec!["120363000000000042@lid".into()];
+            proto.custom_lists = vec![{
+                let mut proto = CustomList::default();
+                proto.list_id = Some("friends".into());
+                proto.user_jid = vec!["120363000000000043@lid".into()];
+                proto
+            }];
+            proto
+        };
+        apply_command_to_device(&mut device, DeviceCommand::SetStatusPrivacy(action.clone()));
+        let mut json = serde_json::to_value(&device).expect("serialize device");
+        let restored: Device = serde_json::from_value(json.clone()).expect("restore device");
+        assert_eq!(restored.status_privacy.as_deref(), Some(&action));
+
+        json["status_privacy"] = serde_json::json!([]);
+        let missing_mode: Device =
+            serde_json::from_value(json.clone()).expect("ignore audience without mode");
+        assert!(missing_mode.status_privacy.is_none());
+
+        json["status_privacy"] = serde_json::json!([10, 255]);
+        let malformed: Device =
+            serde_json::from_value(json.clone()).expect("ignore malformed audience");
+        assert!(malformed.status_privacy.is_none());
+
+        json.as_object_mut().unwrap().remove("status_privacy");
+        let legacy: Device = serde_json::from_value(json).expect("restore legacy device");
+        assert!(legacy.status_privacy.is_none());
+    }
+
+    #[test]
     fn test_history_sync_empty_salt_is_ignored() {
         let mut device = Device::new();
 
         apply_command_to_device(
             &mut device,
-            DeviceCommand::SetNctSaltFromHistorySync(vec![]),
+            DeviceCommand::SetNctSaltFromHistorySync(crate::types::byte_roles::NctSalt::from_vec(
+                vec![],
+            )),
         );
 
         assert_eq!(device.nct_salt, None);

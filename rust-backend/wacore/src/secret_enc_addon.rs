@@ -21,15 +21,47 @@
 //! - `PollVote` / `EventResponse` → `stanzaId || 0x00 || modificationSenderJid`
 //! - everything else (edits, reactions, comments, poll add option) → empty
 
-use anyhow::{Result, anyhow};
-use hkdf::Hkdf;
-use sha2::Sha256;
+use smallvec::SmallVec;
 
 use crate::libsignal::crypto::{aes_256_gcm_decrypt, aes_256_gcm_encrypt};
 
 const GCM_IV_SIZE: usize = 12;
 const GCM_TAG_SIZE: usize = 16;
-const KEY_SIZE: usize = 32;
+pub(crate) const MESSAGE_SECRET_SIZE: usize = 32;
+
+/// Error returned by addon encryption and decryption routines.
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AddonError {
+    #[error("invalid IV size: expected {expected}, got {got}")]
+    InvalidIvSize { expected: usize, got: usize },
+    #[error("encrypted payload too short: need at least {need} bytes for tag, got {got}")]
+    PayloadTooShort { need: usize, got: usize },
+    #[error("HKDF expand failed: {0}")]
+    KeyDerivation(#[source] crate::crypto::CryptoError),
+    #[error("AES-GCM encrypt failed: {0}")]
+    EncryptionFailed(#[source] crate::libsignal::crypto::CryptoProviderError),
+    #[error("addon GCM tag verification failed")]
+    AuthenticationFailed,
+    #[error("protobuf decode failed: {0}")]
+    ProtobufDecode(#[source] waproto::protobuf::DecodeError),
+}
+
+debug_as_display!(AddonError);
+
+/// Stack-backed staging buffer for the HKDF `info` string.
+///
+/// `info` is `stanzaId || parentSender || modificationSender || <usecase>`: a
+/// 32-char stanza id plus two addressed JIDs plus the longest use-case literal
+/// lands near 110 bytes, so 128 covers the real shapes and the derivation runs
+/// without touching the heap. A longer JID pair still works, it just spills.
+type InfoBuffer = SmallVec<[u8; 128]>;
+
+/// Stack-backed AAD buffer, sized for `stanzaId || 0x00 || senderJid`.
+///
+/// Only `AadMode::StanzaAndSender` writes anything; `AadMode::Empty` yields an
+/// empty buffer that never allocates either way.
+pub(crate) type AadBuffer = SmallVec<[u8; 96]>;
 
 /// Use-case literal that goes into the HKDF `info` buffer.
 ///
@@ -94,19 +126,52 @@ pub struct AddonContext<'a> {
     pub modification_type: ModificationType,
 }
 
-/// HKDF derivation, matching `WAUseCaseSecret.createUseCaseSecret`.
-pub fn derive_use_case_secret(
-    message_secret: &[u8],
-    ctx: &AddonContext<'_>,
-) -> Result<[u8; KEY_SIZE]> {
-    if message_secret.len() != KEY_SIZE {
-        return Err(anyhow!(
-            "Invalid messageSecret size: expected {KEY_SIZE}, got {}",
-            message_secret.len()
-        ));
+/// The per-use-case key derived from a [`MessageSecret`]. Distinct from the
+/// parent secret it came from; redacted in `Debug`.
+///
+/// [`MessageSecret`]: crate::types::message_secret::MessageSecret
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct UseCaseSecret([u8; MESSAGE_SECRET_SIZE]);
+
+impl UseCaseSecret {
+    pub const fn from_bytes(bytes: [u8; MESSAGE_SECRET_SIZE]) -> Self {
+        Self(bytes)
     }
 
-    let mut info = Vec::with_capacity(
+    pub const fn as_bytes(&self) -> &[u8; MESSAGE_SECRET_SIZE] {
+        &self.0
+    }
+
+    pub const fn into_bytes(self) -> [u8; MESSAGE_SECRET_SIZE] {
+        self.0
+    }
+}
+
+impl AsRef<[u8]> for UseCaseSecret {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for UseCaseSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UseCaseSecret([REDACTED])")
+    }
+}
+
+impl zeroize::Zeroize for UseCaseSecret {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// HKDF derivation, matching `WAUseCaseSecret.createUseCaseSecret`.
+pub fn derive_use_case_secret(
+    message_secret: &crate::types::message_secret::MessageSecret,
+    ctx: &AddonContext<'_>,
+) -> Result<UseCaseSecret, AddonError> {
+    let mut info = InfoBuffer::with_capacity(
         ctx.stanza_id.len()
             + ctx.parent_msg_original_sender.len()
             + ctx.modification_sender.len()
@@ -117,19 +182,18 @@ pub fn derive_use_case_secret(
     info.extend_from_slice(ctx.modification_sender.as_bytes());
     info.extend_from_slice(ctx.modification_type.as_str().as_bytes());
 
-    let hk = Hkdf::<Sha256>::new(None, message_secret);
-    let mut key = [0u8; KEY_SIZE];
-    hk.expand(&info, &mut key)
-        .map_err(|e| anyhow!("HKDF expand failed: {e}"))?;
-    Ok(key)
+    let mut key = [0u8; MESSAGE_SECRET_SIZE];
+    crate::crypto::hkdf_sha256_into(message_secret.as_bytes(), None, &info, &mut key)
+        .map_err(AddonError::KeyDerivation)?;
+    Ok(UseCaseSecret(key))
 }
 
-pub(crate) fn build_aad(ctx: &AddonContext<'_>) -> Vec<u8> {
+pub(crate) fn build_aad(ctx: &AddonContext<'_>) -> AadBuffer {
     match ctx.modification_type.aad_mode() {
-        AadMode::Empty => Vec::new(),
+        AadMode::Empty => AadBuffer::new(),
         AadMode::StanzaAndSender => {
             let mut aad =
-                Vec::with_capacity(ctx.stanza_id.len() + 1 + ctx.modification_sender.len());
+                AadBuffer::with_capacity(ctx.stanza_id.len() + 1 + ctx.modification_sender.len());
             aad.extend_from_slice(ctx.stanza_id.as_bytes());
             aad.push(0);
             aad.extend_from_slice(ctx.modification_sender.as_bytes());
@@ -142,20 +206,22 @@ pub(crate) fn build_aad(ctx: &AddonContext<'_>) -> Vec<u8> {
 /// Returns `(payload_with_tag, iv)`.
 pub fn encrypt_addon(
     plaintext: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     ctx: &AddonContext<'_>,
-) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE])> {
+) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), AddonError> {
     use rand::Rng;
 
     let key = derive_use_case_secret(message_secret, ctx)?;
     let aad = build_aad(ctx);
 
+    // The thread-local generator directly: seeding a fresh StdRng per addon
+    // ran a full ChaCha key schedule to produce 12 bytes of IV.
     let mut iv = [0u8; GCM_IV_SIZE];
-    rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut iv);
+    rand::rng().fill_bytes(&mut iv);
 
     let mut payload = Vec::with_capacity(plaintext.len() + GCM_TAG_SIZE);
-    aes_256_gcm_encrypt(&key, &iv, &aad, plaintext, &mut payload)
-        .map_err(|e| anyhow!("AES-GCM encrypt failed: {e}"))?;
+    aes_256_gcm_encrypt(key.as_bytes(), &iv, &aad, plaintext, &mut payload)
+        .map_err(AddonError::EncryptionFailed)?;
 
     Ok((payload, iv))
 }
@@ -167,25 +233,26 @@ pub fn encrypt_addon(
 pub fn decrypt_addon(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     ctx: &AddonContext<'_>,
-) -> Result<Vec<u8>> {
-    let nonce: &[u8; GCM_IV_SIZE] = iv
-        .try_into()
-        .map_err(|_| anyhow!("Invalid IV size: expected {GCM_IV_SIZE}, got {}", iv.len()))?;
+) -> Result<Vec<u8>, AddonError> {
+    let nonce: &[u8; GCM_IV_SIZE] = iv.try_into().map_err(|_| AddonError::InvalidIvSize {
+        expected: GCM_IV_SIZE,
+        got: iv.len(),
+    })?;
     if enc_payload.len() < GCM_TAG_SIZE {
-        return Err(anyhow!(
-            "Encrypted payload too short: need at least {GCM_TAG_SIZE} bytes for tag, got {}",
-            enc_payload.len()
-        ));
+        return Err(AddonError::PayloadTooShort {
+            need: GCM_TAG_SIZE,
+            got: enc_payload.len(),
+        });
     }
 
     let key = derive_use_case_secret(message_secret, ctx)?;
     let aad = build_aad(ctx);
 
     let mut plaintext = Vec::with_capacity(enc_payload.len().saturating_sub(GCM_TAG_SIZE));
-    aes_256_gcm_decrypt(&key, nonce, &aad, enc_payload, &mut plaintext)
-        .map_err(|_| anyhow!("Addon GCM tag verification failed"))?;
+    aes_256_gcm_decrypt(key.as_bytes(), nonce, &aad, enc_payload, &mut plaintext)
+        .map_err(|_| AddonError::AuthenticationFailed)?;
     Ok(plaintext)
 }
 
@@ -246,15 +313,8 @@ mod tests {
     }
 
     #[test]
-    fn derive_key_invalid_secret_size() {
-        let bad = [0u8; 16];
-        let c = ctx(ModificationType::MessageEdit, "id", "a", "b");
-        assert!(derive_use_case_secret(&bad, &c).is_err());
-    }
-
-    #[test]
     fn derive_key_changes_with_each_input() {
-        let secret = [0xAAu8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0xAAu8; 32]);
         let base = ctx(ModificationType::MessageEdit, "id1", "alice@s", "bob@s");
         let k0 = derive_use_case_secret(&secret, &base).unwrap();
 
@@ -290,7 +350,7 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_message_edit_roundtrip() {
-        let secret = [0x11u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x11u8; 32]);
         let c = ctx(
             ModificationType::MessageEdit,
             "AC1234567890ABCDEF",
@@ -305,7 +365,7 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_poll_vote_roundtrip_uses_aad() {
-        let secret = [0x22u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x22u8; 32]);
         let c = ctx(
             ModificationType::PollVote,
             "stanza",
@@ -336,7 +396,7 @@ mod tests {
         // try to decrypt with the other under the same key.
         use crate::libsignal::crypto::{aes_256_gcm_decrypt, aes_256_gcm_encrypt};
 
-        let secret = [0x33u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x33u8; 32]);
         let pv_ctx = ctx(ModificationType::PollVote, "stanza", "p@s", "s@s");
         let me_ctx = ctx(ModificationType::MessageEdit, "stanza", "p@s", "s@s");
         let aad_pv = build_aad(&pv_ctx);
@@ -351,21 +411,21 @@ mod tests {
         let plaintext = b"vote payload";
 
         let mut ct = Vec::with_capacity(plaintext.len() + GCM_TAG_SIZE);
-        aes_256_gcm_encrypt(&key, &iv, &aad_pv, plaintext, &mut ct).unwrap();
+        aes_256_gcm_encrypt(key.as_bytes(), &iv, &aad_pv, plaintext, &mut ct).unwrap();
 
         // Same key, PollVote AAD → ok.
         let mut out = Vec::new();
-        aes_256_gcm_decrypt(&key, &iv, &aad_pv, &ct, &mut out).unwrap();
+        aes_256_gcm_decrypt(key.as_bytes(), &iv, &aad_pv, &ct, &mut out).unwrap();
         assert_eq!(out, plaintext);
 
         // Same key, MessageEdit AAD (empty) → must fail despite identical key.
         let mut out2 = Vec::new();
-        assert!(aes_256_gcm_decrypt(&key, &iv, &aad_me, &ct, &mut out2).is_err());
+        assert!(aes_256_gcm_decrypt(key.as_bytes(), &iv, &aad_me, &ct, &mut out2).is_err());
     }
 
     #[test]
     fn decrypt_invalid_iv_size() {
-        let secret = [0x44u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x44u8; 32]);
         let c = ctx(ModificationType::MessageEdit, "id", "p@s", "s@s");
         let (ct, _iv) = encrypt_addon(b"x", &secret, &c).unwrap();
         let bad_iv = [0u8; 8];
@@ -374,7 +434,7 @@ mod tests {
 
     #[test]
     fn decrypt_payload_too_short() {
-        let secret = [0x55u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x55u8; 32]);
         let c = ctx(ModificationType::MessageEdit, "id", "p@s", "s@s");
         let iv = [0u8; GCM_IV_SIZE];
         let too_short = vec![0u8; GCM_TAG_SIZE - 1];

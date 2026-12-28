@@ -7,13 +7,13 @@
 //! proto carrying the comment body; the parent post's key travels in the
 //! outer envelope.
 
-use anyhow::{Result, ensure};
 use waproto::whatsapp as wa;
 
-use crate::secret_enc_addon::{AddonContext, ModificationType, decrypt_addon, encrypt_addon};
+use crate::secret_enc_addon::{
+    AddonContext, AddonError, ModificationType, decrypt_addon, encrypt_addon,
+};
 
 const GCM_IV_SIZE: usize = 12;
-const MESSAGE_SECRET_SIZE: usize = 32;
 
 fn comment_addon_ctx<'a>(
     parent_msg_id: &'a str,
@@ -32,16 +32,11 @@ fn comment_addon_ctx<'a>(
 /// Returns `(payload_with_tag, iv)`.
 pub fn encrypt_comment_with_secret(
     inner: &wa::Message,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     parent_msg_id: &str,
     parent_sender_jid: &str,
     commenter_jid: &str,
-) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE])> {
-    ensure!(
-        message_secret.len() == MESSAGE_SECRET_SIZE,
-        "message_secret must be {MESSAGE_SECRET_SIZE} bytes, got {}",
-        message_secret.len()
-    );
+) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), AddonError> {
     let plaintext = waproto::codec::message_to_vec(inner);
     encrypt_addon(
         &plaintext,
@@ -55,41 +50,39 @@ pub fn encrypt_comment_with_secret(
 pub fn decrypt_comment_with_secret(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     parent_msg_id: &str,
     parent_sender_jid: &str,
     commenter_jid: &str,
-) -> Result<wa::Message> {
-    ensure!(
-        message_secret.len() == MESSAGE_SECRET_SIZE,
-        "message_secret must be {MESSAGE_SECRET_SIZE} bytes, got {}",
-        message_secret.len()
-    );
+) -> Result<wa::Message, AddonError> {
     let plaintext = decrypt_addon(
         enc_payload,
         iv,
         message_secret,
         &comment_addon_ctx(parent_msg_id, parent_sender_jid, commenter_jid),
     )?;
-    Ok(waproto::codec::message_decode(&plaintext[..])?)
+    waproto::codec::message_decode(&plaintext[..]).map_err(AddonError::ProtobufDecode)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SECRET: [u8; 32] = [0x24; 32];
+    const SECRET: crate::types::message_secret::MessageSecret =
+        crate::types::message_secret::MessageSecret::from_bytes([0x24; 32]);
     const PARENT_ID: &str = "3EB0POST";
     const AUTHOR: &str = "111111111111111@lid";
     const COMMENTER: &str = "222222222222222@lid";
 
     fn body(text: &str) -> wa::Message {
-        wa::Message {
-            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                text: Some(text.to_string()),
-                ..Default::default()
-            })),
-            ..Default::default()
+        {
+            let mut proto = wa::Message::default();
+            proto.extended_text_message = waproto::protobuf::MessageField::some({
+                let mut proto = wa::message::ExtendedTextMessage::default();
+                proto.text = Some(text.to_string());
+                proto
+            });
+            proto
         }
     }
 
@@ -102,7 +95,7 @@ mod tests {
             decrypt_comment_with_secret(&enc, &iv, &SECRET, PARENT_ID, AUTHOR, COMMENTER).unwrap();
         assert_eq!(
             out.extended_text_message
-                .as_ref()
+                .as_option()
                 .and_then(|m| m.text.as_deref()),
             Some("nice post")
         );
@@ -120,14 +113,6 @@ mod tests {
                 &enc, &iv, &SECRET, PARENT_ID, AUTHOR, COMMENTER
             )
             .is_err()
-        );
-    }
-
-    #[test]
-    fn invalid_secret_size_rejected() {
-        let inner = body("x");
-        assert!(
-            encrypt_comment_with_secret(&inner, &[0u8; 31], PARENT_ID, AUTHOR, COMMENTER).is_err()
         );
     }
 }

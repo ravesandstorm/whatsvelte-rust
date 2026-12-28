@@ -1,6 +1,9 @@
 use e2e_tests::TestClient;
 use log::info;
 use wacore::types::events::Event;
+use whatsapp_rust::{
+    ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
+};
 
 #[tokio::test]
 async fn test_set_profile_picture() -> anyhow::Result<()> {
@@ -15,21 +18,24 @@ async fn test_set_profile_picture() -> anyhow::Result<()> {
     let response = client
         .client
         .profile()
-        .set_profile_picture(fake_image.clone())
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(
+            fake_image.clone(),
+        ))
         .await?;
     info!("Profile picture set successfully, id={}", response.id);
 
     // Verify the picture can be retrieved
-    let own_jid = client
-        .client
-        .get_pn()
-        .expect("should have PN after pairing");
+    let own_jid = client.client.pn().expect("should have PN after pairing");
     info!("Fetching profile picture for own JID: {}", own_jid);
     let pic = client
         .client
-        .contacts()
-        .get_profile_picture(&own_jid, false)
-        .await?;
+        .pictures()
+        .lookup(ProfilePictureRequest::new(
+            ProfilePictureTarget::Contact(&own_jid),
+            ProfilePictureType::Full,
+        ))
+        .await?
+        .into_found();
     assert!(
         pic.is_some(),
         "Profile picture should be retrievable after setting"
@@ -74,7 +80,11 @@ async fn test_set_profile_picture_then_update() -> anyhow::Result<()> {
     // Set first picture
     let image1 = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01];
     info!("Setting first profile picture...");
-    let resp1 = client.client.profile().set_profile_picture(image1).await?;
+    let resp1 = client
+        .client
+        .profile()
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(image1))
+        .await?;
     info!("First picture set, id={}", resp1.id);
 
     // Drain the PictureUpdate event from first set
@@ -85,22 +95,27 @@ async fn test_set_profile_picture_then_update() -> anyhow::Result<()> {
     // Set second picture (update)
     let image2 = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02];
     info!("Setting second profile picture...");
-    let resp2 = client.client.profile().set_profile_picture(image2).await?;
+    let resp2 = client
+        .client
+        .profile()
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(image2))
+        .await?;
     info!("Second picture set, id={}", resp2.id);
 
     // IDs should differ since the picture changed
     assert_ne!(resp1.id, resp2.id, "Picture IDs should differ after update");
 
     // Verify the updated picture is returned
-    let own_jid = client
-        .client
-        .get_pn()
-        .expect("should have PN after pairing");
+    let own_jid = client.client.pn().expect("should have PN after pairing");
     let pic = client
         .client
-        .contacts()
-        .get_profile_picture(&own_jid, false)
-        .await?;
+        .pictures()
+        .lookup(ProfilePictureRequest::new(
+            ProfilePictureTarget::Contact(&own_jid),
+            ProfilePictureType::Full,
+        ))
+        .await?
+        .into_found();
     assert!(pic.is_some());
     assert_eq!(
         pic.unwrap().id,
@@ -121,7 +136,11 @@ async fn test_remove_profile_picture() -> anyhow::Result<()> {
     // First set a picture
     let image = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
     info!("Setting profile picture before removal test...");
-    client.client.profile().set_profile_picture(image).await?;
+    client
+        .client
+        .profile()
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(image))
+        .await?;
 
     // Drain the PictureUpdate event
     let _ = client
@@ -134,10 +153,7 @@ async fn test_remove_profile_picture() -> anyhow::Result<()> {
     info!("Profile picture removed successfully");
 
     // Verify we receive a PictureUpdate event with removed=true
-    let own_jid = client
-        .client
-        .get_pn()
-        .expect("should have PN after pairing");
+    let own_jid = client.client.pn().expect("should have PN after pairing");
     let expected_jid = own_jid.to_non_ad();
     let event = client
         .wait_for_event(
@@ -156,11 +172,14 @@ async fn test_remove_profile_picture() -> anyhow::Result<()> {
     // Verify the picture is gone
     let pic = client
         .client
-        .contacts()
-        .get_profile_picture(&own_jid, false)
+        .pictures()
+        .lookup(ProfilePictureRequest::new(
+            ProfilePictureTarget::Contact(&own_jid),
+            ProfilePictureType::Full,
+        ))
         .await?;
     assert!(
-        pic.is_none(),
+        matches!(pic, ProfilePictureLookup::NotFound),
         "Profile picture should be gone after removal"
     );
     info!("Confirmed: no profile picture after removal");
@@ -175,17 +194,20 @@ async fn test_get_nonexistent_profile_picture() -> anyhow::Result<()> {
 
     let client = TestClient::connect("e2e_get_no_ppic").await?;
 
-    // Query own picture without ever setting one — should return None
-    let own_jid = client
-        .client
-        .get_pn()
-        .expect("should have PN after pairing");
+    // Query own picture without ever setting one — should return NotFound
+    let own_jid = client.client.pn().expect("should have PN after pairing");
     let pic = client
         .client
-        .contacts()
-        .get_profile_picture(&own_jid, true)
+        .pictures()
+        .lookup(ProfilePictureRequest::new(
+            ProfilePictureTarget::Contact(&own_jid),
+            ProfilePictureType::Preview,
+        ))
         .await?;
-    assert!(pic.is_none(), "Should return None for user with no picture");
+    assert!(
+        matches!(pic, ProfilePictureLookup::NotFound),
+        "Should return NotFound for user with no picture"
+    );
     info!("Confirmed: no picture for fresh user");
 
     client.disconnect().await;
@@ -201,7 +223,11 @@ async fn test_get_contact_profile_picture() -> anyhow::Result<()> {
 
     // Client B sets a profile picture
     let image = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x42];
-    let set_resp = client_b.client.profile().set_profile_picture(image).await?;
+    let set_resp = client_b
+        .client
+        .profile()
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(image))
+        .await?;
     info!("Client B set picture, id={}", set_resp.id);
 
     // Drain B's own PictureUpdate event
@@ -210,16 +236,16 @@ async fn test_get_contact_profile_picture() -> anyhow::Result<()> {
         .await?;
 
     // Client A fetches Client B's profile picture
-    let jid_b = client_b
-        .client
-        .get_pn()
-        .expect("B should have PN")
-        .to_non_ad();
+    let jid_b = client_b.client.pn().expect("B should have PN").to_non_ad();
     let pic = client_a
         .client
-        .contacts()
-        .get_profile_picture(&jid_b, false)
-        .await?;
+        .pictures()
+        .lookup(ProfilePictureRequest::new(
+            ProfilePictureTarget::Contact(&jid_b),
+            ProfilePictureType::Full,
+        ))
+        .await?
+        .into_found();
     assert!(pic.is_some(), "A should see B's profile picture");
     let pic = pic.unwrap();
     assert_eq!(pic.id, set_resp.id, "Picture ID should match what B set");
@@ -235,13 +261,17 @@ async fn test_get_contact_profile_picture() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn test_get_profile_picture_preview_and_full() -> anyhow::Result<()> {
+async fn test_lookup_picture_preview_and_full() -> anyhow::Result<()> {
     let _ = env_logger::builder().is_test(true).try_init();
 
     let mut client = TestClient::connect("e2e_ppic_types").await?;
 
     let image = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x99];
-    let set_resp = client.client.profile().set_profile_picture(image).await?;
+    let set_resp = client
+        .client
+        .profile()
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(image))
+        .await?;
     info!("Picture set, id={}", set_resp.id);
 
     // Drain PictureUpdate
@@ -249,17 +279,18 @@ async fn test_get_profile_picture_preview_and_full() -> anyhow::Result<()> {
         .wait_for_event(10, |e| matches!(e, Event::PictureUpdate(_)))
         .await?;
 
-    let own_jid = client
-        .client
-        .get_pn()
-        .expect("should have PN after pairing");
+    let own_jid = client.client.pn().expect("should have PN after pairing");
 
     // Fetch preview
     let preview = client
         .client
-        .contacts()
-        .get_profile_picture(&own_jid, true)
-        .await?;
+        .pictures()
+        .lookup(ProfilePictureRequest::new(
+            ProfilePictureTarget::Contact(&own_jid),
+            ProfilePictureType::Preview,
+        ))
+        .await?
+        .into_found();
     assert!(preview.is_some(), "Preview should be available");
     let preview = preview.unwrap();
     assert_eq!(preview.id, set_resp.id);
@@ -268,9 +299,13 @@ async fn test_get_profile_picture_preview_and_full() -> anyhow::Result<()> {
     // Fetch full
     let full = client
         .client
-        .contacts()
-        .get_profile_picture(&own_jid, false)
-        .await?;
+        .pictures()
+        .lookup(ProfilePictureRequest::new(
+            ProfilePictureTarget::Contact(&own_jid),
+            ProfilePictureType::Full,
+        ))
+        .await?
+        .into_found();
     assert!(full.is_some(), "Full picture should be available");
     let full = full.unwrap();
     assert_eq!(full.id, set_resp.id);

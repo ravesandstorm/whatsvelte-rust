@@ -1,12 +1,13 @@
-//! Codes sent as the `error` attr on `<ack class="message">` nacks
-//! (`Handle/MsgSendAck.js` + `Create/NackFromStanza.js`). Server stops
-//! retransmitting on receipt; use vs `<receipt type="retry">` for
-//! recoverable errors.
+//! Codes sent as the `error` attribute on protocol rejection acknowledgements.
+//! The server stops retransmitting on receipt; use `<receipt type="retry">`
+//! instead for recoverable errors.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, crate::WireEnum)]
 #[wire(kind = "int")]
 #[allow(dead_code)]
 pub enum NackReason {
+    #[wire = 415]
+    UnsupportedMessage,
     #[wire = 421]
     StaleGroupAddressingMode,
     #[wire = 475]
@@ -50,6 +51,7 @@ mod tests {
     /// can't silently break server compatibility.
     #[test]
     fn nack_reason_codes_match_wa_web() {
+        assert_eq!(NackReason::UnsupportedMessage.code(), 415);
         assert_eq!(NackReason::StaleGroupAddressingMode.code(), 421);
         assert_eq!(NackReason::NewChatMessagesCapped.code(), 475);
         assert_eq!(NackReason::ParsingError.code(), 487);
@@ -65,5 +67,11 @@ mod tests {
         assert_eq!(NackReason::UnsupportedAdminRevoke.code(), 550);
         assert_eq!(NackReason::UnsupportedLIDGroup.code(), 551);
         assert_eq!(NackReason::DBOperationFailed.code(), 552);
+    }
+
+    #[test]
+    fn nack_reason_preserves_unknown_numeric_codes() {
+        assert_eq!(NackReason::from(599), NackReason::Unknown(599));
+        assert_eq!(NackReason::Unknown(599).code(), 599);
     }
 }

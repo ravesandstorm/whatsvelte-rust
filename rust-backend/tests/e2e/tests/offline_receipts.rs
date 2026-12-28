@@ -12,16 +12,33 @@ async fn test_deferred_delivery_receipt() -> anyhow::Result<()> {
 
     let jid_b = client_b.jid().await;
 
+    client_b.take_primary_offline().await?;
     client_b.disconnect().await;
     info!("Client B fully disconnected");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     let text = "Hello offline B!";
+    let requested_id = whatsapp_rust::MessageId::new("3EB0AABBCCDDEEFF00112233")?;
+    let ack = client_a
+        .client
+        .wait_for_node(whatsapp_rust::NodeFilter::tag("ack").attr("id", requested_id.to_string()));
     let msg_id = client_a
         .client
-        .send_message(jid_b.clone(), text_msg(text))
+        .send(
+            whatsapp_rust::SendRequest::new(&jid_b, text_msg(text))
+                .with_options(whatsapp_rust::SendOptions::default().with_message_id(requested_id)),
+        )
         .await?
         .message_id;
+    let ack = tokio::time::timeout(std::time::Duration::from_secs(10), ack).await??;
+    assert!(
+        ack.get_attr("class")
+            .is_some_and(|value| value.as_str() == "message"),
+        "a durably queued offline message must receive a successful server ACK"
+    );
+    assert!(
+        ack.get_attr("error").is_none(),
+        "a durably queued offline message must not receive an error ACK"
+    );
     info!("Client A sent message to offline B: {msg_id}");
 
     // Sender receipt (type="sender") IS expected — only check that no Delivered arrives.
@@ -32,7 +49,7 @@ async fn test_deferred_delivery_receipt() -> anyhow::Result<()> {
                 matches!(
                     e,
                     Event::Receipt(receipt)
-                    if receipt.message_ids.contains(&msg_id)
+                    if receipt.message_ids.iter().any(|id| *id == msg_id)
                         && receipt.r#type == ReceiptType::Delivered
                 )
             },
@@ -58,9 +75,8 @@ async fn test_bidirectional_offline_receipt() -> anyhow::Result<()> {
 
     info!("B={jid_b}");
 
-    client_b.client.reconnect().await;
-    info!("B disconnected");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    client_b.go_offline().await?;
+    info!("B is offline");
 
     let text = "Bidirectional offline test";
     let msg_id = client_a
@@ -70,21 +86,22 @@ async fn test_bidirectional_offline_receipt() -> anyhow::Result<()> {
         .message_id;
     info!("A sent message to offline B: {msg_id}");
 
-    client_a.client.reconnect().await;
-    info!("A disconnected");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    client_a.go_offline().await?;
+    info!("A is offline");
 
-    // B reconnects and receives the message
+    // B comes back first, on purpose: the receipt A is owed can only be queued
+    // once B has taken delivery, which the backoff schedule left to chance.
+    client_b.come_back_online();
     client_b.wait_for_text(text, 30).await?;
     info!("B received offline message");
 
-    // A reconnects and receives the deferred delivery receipt
+    client_a.come_back_online();
     client_a
         .wait_for_event(30, |e| {
             matches!(
                 e,
                 Event::Receipt(receipt)
-                if receipt.message_ids.contains(&msg_id)
+                if receipt.message_ids.iter().any(|id| *id == msg_id)
                     && receipt.r#type == ReceiptType::Delivered
             )
         })
@@ -109,9 +126,9 @@ async fn test_deferred_delivery_receipt_on_reconnect() -> anyhow::Result<()> {
 
     info!("B={jid_b}");
 
-    client_b.client.reconnect().await;
-    info!("B disconnected (will auto-reconnect)");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    client_b.take_primary_offline().await?;
+    client_b.go_offline().await?;
+    info!("B is offline");
 
     let text = "Waiting for delivery receipt";
     let msg_id = client_a
@@ -121,7 +138,8 @@ async fn test_deferred_delivery_receipt_on_reconnect() -> anyhow::Result<()> {
         .message_id;
     info!("A sent message to offline B: {msg_id}");
 
-    // Timeout shorter than reconnect backoff so B is still offline during this window.
+    // B stays down for the whole window now, so this is a negative about a
+    // recipient that is provably offline rather than one that probably still is.
     client_a
         .assert_no_event(
             3,
@@ -129,7 +147,7 @@ async fn test_deferred_delivery_receipt_on_reconnect() -> anyhow::Result<()> {
                 matches!(
                     e,
                     Event::Receipt(receipt)
-                    if receipt.message_ids.contains(&msg_id)
+                    if receipt.message_ids.iter().any(|id| *id == msg_id)
                         && receipt.r#type == ReceiptType::Delivered
                 )
             },
@@ -139,6 +157,7 @@ async fn test_deferred_delivery_receipt_on_reconnect() -> anyhow::Result<()> {
     info!("Confirmed: no early delivery receipt");
 
     // B reconnects and receives the message
+    client_b.come_back_online();
     client_b.wait_for_text(text, 30).await?;
     info!("B received the offline message after reconnect");
 
@@ -148,7 +167,7 @@ async fn test_deferred_delivery_receipt_on_reconnect() -> anyhow::Result<()> {
             matches!(
                 e,
                 Event::Receipt(receipt)
-                if receipt.message_ids.contains(&msg_id)
+                if receipt.message_ids.iter().any(|id| *id == msg_id)
                     && receipt.r#type == ReceiptType::Delivered
             )
         })
@@ -182,20 +201,20 @@ async fn test_offline_presence_coalescing() -> anyhow::Result<()> {
         .await?;
     info!("B received initial presence");
 
-    client_b.client.reconnect().await;
-    info!("B disconnected (will auto-reconnect)");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    client_b.go_offline().await?;
+    info!("B is offline");
 
-    // A changes presence multiple times while B is offline
+    // A changes presence multiple times while B is offline. Both stanzas go out
+    // over A's single socket, so the server already sees them in send order —
+    // no pacing needed for the coalescing check below.
     client_a.client.presence().set_unavailable().await?;
     info!("A set unavailable");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     client_a.client.presence().set_available().await?;
     info!("A set available again");
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     // B reconnects — coalescing means only the latest state arrives, not all 3
+    client_b.come_back_online();
     let presence_event = client_b
         .wait_for_event(30, |e| matches!(e, Event::Presence(_)))
         .await?;
@@ -221,5 +240,38 @@ async fn test_offline_presence_coalescing() -> anyhow::Result<()> {
     client_a.disconnect().await;
     client_b.disconnect().await;
 
+    Ok(())
+}
+
+/// Pausing a companion alone does not stop the separate primary receiver.
+#[tokio::test]
+async fn test_online_primary_receipts_while_companion_is_offline() -> anyhow::Result<()> {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let mut sender = TestClient::connect("e2e_primary_online_sender").await?;
+    let mut companion = TestClient::connect("e2e_primary_online_companion").await?;
+    let target = companion.jid().await;
+
+    // Only the companion goes offline; the primary remains independently online.
+    companion.go_offline().await?;
+    let text = "primary delivery preserves the companion copy";
+    let id = sender
+        .client
+        .send_message(target, text_msg(text))
+        .await?
+        .message_id;
+    sender
+        .wait_for_event(10, |event| {
+            matches!(event,
+                Event::Receipt(receipt) if receipt.message_ids.iter().any(|message_id| *message_id == id)
+                    && receipt.r#type == ReceiptType::Delivered
+            )
+        })
+        .await?;
+    assert!(!companion.client.is_socket_connected());
+
+    companion.come_back_online();
+    companion.wait_for_text(text, 30).await?;
+    sender.disconnect().await;
+    companion.disconnect().await;
     Ok(())
 }

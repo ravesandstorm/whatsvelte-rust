@@ -12,7 +12,7 @@
 //! doing so requires a callback into the consumer's message store to
 //! fetch the parent's `messageContextInfo.messageSecret`. Consumers:
 //!
-//! 1. Observe `Event::Message` for messages whose
+//! 1. Observe `Event::Messages` for messages whose
 //!    `message.secret_encrypted_message.secret_enc_type == MessageEdit`.
 //! 2. Detect the envelope with [`extract_envelope`].
 //! 3. Look up the targeted message via `target_message_key`.
@@ -22,12 +22,65 @@
 //!
 //! Mirrors the existing flow for poll vote decryption (`Polls::decrypt_vote`).
 
-use anyhow::{Result, anyhow};
 use log::warn;
 use wacore::message_edit::{self, MessageEditContext};
 use wacore::secret_enc_addon::ModificationType;
 use wacore_binary::Jid;
+use wacore_binary::jid::JidError;
+use waproto::protobuf::MessageField;
 use waproto::whatsapp as wa;
+
+/// Failures of the target-key sender resolvers ([`EncryptedEdit::original_sender_jid`],
+/// [`SecretEncrypted::original_sender_jid`], [`SecretEncrypted::original_sender_for_dispatch`]).
+///
+/// Both variants mean the peer sent a target message key we cannot attribute,
+/// so retrying the same envelope yields the same result.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum MessageEditError {
+    /// A JID carried by the target message key did not parse.
+    #[error("invalid {field} in target message key")]
+    InvalidTargetJid {
+        /// Wire name of the offending target-key field.
+        field: &'static str,
+        #[source]
+        source: JidError,
+    },
+    /// The target key carried neither `participant` nor `remote_jid`, and
+    /// `from_me` was not `Some(true)`, so no author can be derived from it.
+    #[error("target message key missing participant and remote_jid")]
+    MissingTargetSender,
+}
+
+impl std::fmt::Debug for MessageEditError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum SecretDecryptError {
+    #[error("{0}")]
+    Edit(#[from] message_edit::MessageEditCryptoError),
+    #[error("{0}")]
+    Reaction(#[from] wacore::reaction::ReactionError),
+    #[error("{0}")]
+    Comment(#[from] wacore::secret_enc_addon::AddonError),
+    #[error("{prior}; fallback: {fallback}")]
+    Attempts {
+        prior: Box<SecretDecryptError>,
+        fallback: Box<SecretDecryptError>,
+    },
+}
+
+impl std::fmt::Debug for SecretDecryptError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
 
 /// Decrypt a `secret_encrypted_message` MESSAGE_EDIT envelope.
 ///
@@ -49,11 +102,11 @@ use waproto::whatsapp as wa;
 pub fn decrypt(
     enc_payload: &[u8],
     enc_iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     original_msg_id: &str,
     original_sender_jid: &Jid,
     editor_jid: &Jid,
-) -> Result<wa::Message> {
+) -> Result<wa::Message, SecretDecryptError> {
     let primary_orig = original_sender_jid.to_non_ad_string();
     let primary_editor = editor_jid.to_non_ad_string();
     let primary = MessageEditContext {
@@ -61,7 +114,12 @@ pub fn decrypt(
         original_sender_jid: &primary_orig,
         editor_jid: &primary_editor,
     };
-    message_edit::decrypt_message_edit(enc_payload, enc_iv, message_secret, &primary)
+    Ok(message_edit::decrypt_message_edit(
+        enc_payload,
+        enc_iv,
+        message_secret,
+        &primary,
+    )?)
 }
 
 /// Same as [`decrypt`] but tries a fallback addressing combination if
@@ -75,13 +133,13 @@ pub fn decrypt(
 pub fn decrypt_with_fallback(
     enc_payload: &[u8],
     enc_iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     original_msg_id: &str,
     original_sender_jid: &Jid,
     editor_jid: &Jid,
     fallback_original_sender: Option<&Jid>,
     fallback_editor: Option<&Jid>,
-) -> Result<wa::Message> {
+) -> Result<wa::Message, SecretDecryptError> {
     decrypt_secret_encrypted_with_fallback(
         enc_payload,
         enc_iv,
@@ -120,20 +178,28 @@ pub fn extract_envelope(msg: &wa::Message) -> Option<EncryptedEdit<'_>> {
 /// ```
 ///
 /// `inner` is the value returned by [`decrypt`]. Returns `None` if the
-/// decrypted message did not contain `protocol_message.edited_message`
-/// (caller should log + skip).
-pub fn rewrap_as_legacy_edit(inner: wa::Message) -> Option<wa::Message> {
-    let pm = inner.protocol_message?;
-    let edited = pm.edited_message?;
-    Some(wa::Message {
-        protocol_message: Some(Box::new(wa::message::ProtocolMessage {
-            key: pm.key,
-            r#type: Some(wa::message::protocol_message::Type::MessageEdit as i32),
-            edited_message: Some(edited),
-            timestamp_ms: pm.timestamp_ms,
-            ..Default::default()
-        })),
-        ..Default::default()
+/// decrypted message is not a `MESSAGE_EDIT` protocol message carrying
+/// `protocol_message.edited_message` (caller should log + skip): the
+/// projection must never relabel another protocol kind as an edit, or
+/// downstream validation would authenticate a shape the sender did not
+/// send.
+pub fn rewrap_as_legacy_edit(mut inner: wa::Message) -> Option<wa::Message> {
+    let mut pm = inner.protocol_message.take()?;
+    if pm.r#type != Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
+        return None;
+    }
+    let edited = pm.edited_message.take()?;
+    Some({
+        let mut proto_ = wa::Message::default();
+        proto_.protocol_message = MessageField::some({
+            let mut proto_ = wa::message::ProtocolMessage::default();
+            proto_.key = std::mem::take(&mut pm.key);
+            proto_.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+            proto_.edited_message = MessageField::some(edited);
+            proto_.timestamp_ms = pm.timestamp_ms;
+            proto_
+        });
+        proto_
     })
 }
 
@@ -166,7 +232,7 @@ impl<'a> EncryptedEdit<'a> {
     /// 1. `participant` if present (always set in groups).
     /// 2. `my_jid` if `from_me == Some(true)`.
     /// 3. `remote_jid` otherwise.
-    pub fn original_sender_jid(&self, my_jid: &Jid) -> Result<Jid> {
+    pub fn original_sender_jid(&self, my_jid: &Jid) -> Result<Jid, MessageEditError> {
         resolve_target_sender(self.target_message_key, my_jid)
     }
 
@@ -201,11 +267,14 @@ fn edit_author_from_envelope(is_from_me: bool, envelope_sender: &Jid, my_jid: &J
 
 /// Resolve the original sender JID from a `secret_encrypted_message`'s target
 /// key (see [`EncryptedEdit::original_sender_jid`] for the rationale).
-fn resolve_target_sender(target: &wa::MessageKey, my_jid: &Jid) -> Result<Jid> {
+fn resolve_target_sender(target: &wa::MessageKey, my_jid: &Jid) -> Result<Jid, MessageEditError> {
     if let Some(p) = target.participant.as_deref() {
         return p
             .parse::<Jid>()
-            .map_err(|e| anyhow!("invalid participant jid in target key: {e}"));
+            .map_err(|source| MessageEditError::InvalidTargetJid {
+                field: "participant",
+                source,
+            });
     }
     if target.from_me == Some(true) {
         return Ok(my_jid.to_non_ad());
@@ -213,9 +282,12 @@ fn resolve_target_sender(target: &wa::MessageKey, my_jid: &Jid) -> Result<Jid> {
     let raw = target
         .remote_jid
         .as_deref()
-        .ok_or_else(|| anyhow!("target message key missing participant and remote_jid"))?;
+        .ok_or(MessageEditError::MissingTargetSender)?;
     raw.parse::<Jid>()
-        .map_err(|e| anyhow!("invalid remote_jid in target key: {e}"))
+        .map_err(|source| MessageEditError::InvalidTargetJid {
+            field: "remoteJid",
+            source,
+        })
 }
 
 /// Which `secret_encrypted_message` use case an envelope carries.
@@ -242,11 +314,12 @@ impl SecretEncKind {
     fn from_proto(t: wa::message::secret_encrypted_message::SecretEncType) -> Option<Self> {
         use wa::message::secret_encrypted_message::SecretEncType as T;
         match t {
-            T::EventEdit => Some(Self::EventEdit),
-            T::MessageEdit => Some(Self::MessageEdit),
-            T::PollEdit => Some(Self::PollEdit),
-            T::PollAddOption => Some(Self::PollAddOption),
-            T::MessageSchedule | T::Unknown => None,
+            T::EVENT_EDIT => Some(Self::EventEdit),
+            T::MESSAGE_EDIT => Some(Self::MessageEdit),
+            T::POLL_EDIT => Some(Self::PollEdit),
+            T::POLL_ADD_OPTION => Some(Self::PollAddOption),
+            T::MESSAGE_SCHEDULE | T::UNKNOWN => None,
+            _ => None,
         }
     }
 
@@ -286,7 +359,7 @@ impl<'a> SecretEncrypted<'a> {
     /// MESSAGE_EDIT prefer [`Self::original_sender_for_dispatch`] on the receive
     /// path. Authoritative for poll/event kinds (whose target key carries the
     /// real author).
-    pub fn original_sender_jid(&self, my_jid: &Jid) -> Result<Jid> {
+    pub fn original_sender_jid(&self, my_jid: &Jid) -> Result<Jid, MessageEditError> {
         resolve_target_sender(self.target_message_key, my_jid)
     }
 
@@ -305,7 +378,7 @@ impl<'a> SecretEncrypted<'a> {
         is_from_me: bool,
         envelope_sender: &Jid,
         my_jid: &Jid,
-    ) -> Result<Jid> {
+    ) -> Result<Jid, MessageEditError> {
         match self.kind {
             SecretEncKind::MessageEdit => Ok(edit_author_from_envelope(
                 is_from_me,
@@ -317,33 +390,46 @@ impl<'a> SecretEncrypted<'a> {
     }
 }
 
+/// Whether the message carries a secret-encrypted addon envelope at all,
+/// regardless of whether that envelope is well formed.
+///
+/// [`extract_secret_encrypted`] answers "can this be opened", which is the
+/// wrong question for anything deciding that the consumer did not get real
+/// content: it returns `None` both for a plain message and for a tagged
+/// envelope that is malformed, and those two must not be treated alike.
+pub fn carries_secret_encrypted(msg: &wa::Message) -> bool {
+    msg.secret_encrypted_message.as_option().is_some()
+        || msg.enc_reaction_message.as_option().is_some()
+        || msg.enc_comment_message.as_option().is_some()
+}
+
 /// Extract any supported `secret_encrypted_message` envelope (EVENT_EDIT,
 /// MESSAGE_EDIT, POLL_EDIT, POLL_ADD_OPTION) from a received message.
 ///
 /// Returns `None` when the message is not secret-encrypted, carries an
 /// unsupported type, or is malformed (missing fields, IV not 12 bytes).
 pub fn extract_secret_encrypted(msg: &wa::Message) -> Option<SecretEncrypted<'_>> {
-    if let Some(sec) = msg.secret_encrypted_message.as_ref() {
-        let kind = SecretEncKind::from_proto(sec.secret_enc_type())?;
+    if let Some(sec) = msg.secret_encrypted_message.as_option() {
+        let kind = SecretEncKind::from_proto(sec.secret_enc_type?)?;
         return secret_envelope(
             kind,
-            sec.target_message_key.as_ref(),
+            sec.target_message_key.as_option(),
             sec.enc_payload.as_deref(),
             sec.enc_iv.as_deref(),
         );
     }
-    if let Some(enc) = msg.enc_reaction_message.as_ref() {
+    if let Some(enc) = msg.enc_reaction_message.as_option() {
         return secret_envelope(
             SecretEncKind::EncReaction,
-            enc.target_message_key.as_ref(),
+            enc.target_message_key.as_option(),
             enc.enc_payload.as_deref(),
             enc.enc_iv.as_deref(),
         );
     }
-    if let Some(enc) = msg.enc_comment_message.as_ref() {
+    if let Some(enc) = msg.enc_comment_message.as_option() {
         return secret_envelope(
             SecretEncKind::EncComment,
-            enc.target_message_key.as_ref(),
+            enc.target_message_key.as_option(),
             enc.enc_payload.as_deref(),
             enc.enc_iv.as_deref(),
         );
@@ -383,12 +469,12 @@ fn secret_envelope<'a>(
 pub fn decrypt_secret_encrypted(
     enc_payload: &[u8],
     enc_iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     kind: SecretEncKind,
     original_msg_id: &str,
     original_sender_jid: &Jid,
     modification_sender_jid: &Jid,
-) -> Result<wa::Message> {
+) -> Result<wa::Message, SecretDecryptError> {
     let orig = original_sender_jid.to_non_ad_string();
     let sender = modification_sender_jid.to_non_ad_string();
     match kind {
@@ -404,32 +490,33 @@ pub fn decrypt_secret_encrypted(
                 &orig,
                 &sender,
             )?;
-            Ok(wa::Message {
-                reaction_message: Some(Box::new(reaction)),
-                ..Default::default()
+            Ok({
+                let mut proto = wa::Message::default();
+                proto.reaction_message = MessageField::some(reaction);
+                proto
             })
         }
-        SecretEncKind::EncComment => wacore::comment::decrypt_comment_with_secret(
+        SecretEncKind::EncComment => Ok(wacore::comment::decrypt_comment_with_secret(
             enc_payload,
             enc_iv,
             message_secret,
             original_msg_id,
             &orig,
             &sender,
-        ),
+        )?),
         _ => {
             let ctx = MessageEditContext {
                 original_msg_id,
                 original_sender_jid: &orig,
                 editor_jid: &sender,
             };
-            message_edit::decrypt_secret_encrypted(
+            Ok(message_edit::decrypt_secret_encrypted(
                 enc_payload,
                 enc_iv,
                 message_secret,
                 kind.modification_type(),
                 &ctx,
-            )
+            )?)
         }
     }
 }
@@ -440,14 +527,14 @@ pub fn decrypt_secret_encrypted(
 pub fn decrypt_secret_encrypted_with_fallback(
     enc_payload: &[u8],
     enc_iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::MessageSecret,
     kind: SecretEncKind,
     original_msg_id: &str,
     original_sender_jid: &Jid,
     modification_sender_jid: &Jid,
     fallback_original_sender: Option<&Jid>,
     fallback_modification_sender: Option<&Jid>,
-) -> Result<wa::Message> {
+) -> Result<wa::Message, SecretDecryptError> {
     // The reaction/comment kinds decode a different inner proto, so they go
     // through the per-kind dispatch instead of the wacore Message-only helper.
     // Like the receive path, every distinct LID/PN combination is attempted:
@@ -493,7 +580,12 @@ pub fn decrypt_secret_encrypted_with_fallback(
                 sender,
             ) {
                 Ok(inner) => return Ok(inner),
-                Err(e) => last_err = anyhow!("{last_err}; fallback: {e}"),
+                Err(e) => {
+                    last_err = SecretDecryptError::Attempts {
+                        prior: Box::new(last_err),
+                        fallback: Box::new(e),
+                    }
+                }
             }
             tried.push(pair);
         }
@@ -524,45 +616,51 @@ pub fn decrypt_secret_encrypted_with_fallback(
         })
     };
 
-    message_edit::decrypt_secret_encrypted_with_fallback(
+    Ok(message_edit::decrypt_secret_encrypted_with_fallback(
         enc_payload,
         enc_iv,
         message_secret,
         kind.modification_type(),
         &primary,
         fallback_ctx.as_ref(),
-    )
+    )?)
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use wacore::message_edit::encrypt_message_edit;
 
     fn inner(text: &str) -> wa::Message {
-        wa::Message {
-            protocol_message: Some(Box::new(wa::message::ProtocolMessage {
-                key: Some(wa::MessageKey {
-                    remote_jid: Some("123@s.whatsapp.net".to_string()),
-                    from_me: Some(false),
-                    id: Some("AC1".to_string()),
-                    participant: None,
-                }),
-                r#type: Some(wa::message::protocol_message::Type::MessageEdit as i32),
-                edited_message: Some(Box::new(wa::Message {
-                    conversation: Some(text.to_string()),
-                    ..Default::default()
-                })),
-                timestamp_ms: Some(1_700_000_000_000),
-                ..Default::default()
-            })),
-            ..Default::default()
+        {
+            let mut proto_ = wa::Message::default();
+            proto_.protocol_message = MessageField::some({
+                let mut proto_ = wa::message::ProtocolMessage::default();
+                proto_.key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("123@s.whatsapp.net".to_string());
+                    proto.from_me = Some(false);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = None;
+                    proto
+                });
+                proto_.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+                proto_.edited_message = MessageField::some({
+                    let mut proto = wa::Message::default();
+                    proto.conversation = Some(text.to_string());
+                    proto
+                });
+                proto_.timestamp_ms = Some(1_700_000_000_000);
+                proto_
+            });
+            proto_
         }
     }
 
     #[test]
     fn decrypt_normalises_device_suffix() {
-        let secret = [0x55u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x55u8; 32]);
         // Encrypt with the non-AD form, the only form WA actually feeds to HKDF.
         let ctx = MessageEditContext {
             original_msg_id: "AC1",
@@ -576,8 +674,8 @@ mod tests {
         let m = decrypt(&enc, &iv, &secret, "AC1", &with_device, &with_device).unwrap();
         assert_eq!(
             m.protocol_message
-                .as_ref()
-                .and_then(|pm| pm.edited_message.as_ref())
+                .as_option()
+                .and_then(|pm| pm.edited_message.as_option())
                 .and_then(|e| e.conversation.as_deref()),
             Some("hi")
         );
@@ -585,22 +683,25 @@ mod tests {
 
     #[test]
     fn extract_envelope_recognises_message_edit() {
-        let msg = wa::Message {
-            secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-                target_message_key: Some(wa::MessageKey {
-                    remote_jid: Some("g@g.us".to_string()),
-                    from_me: Some(false),
-                    id: Some("AC1".to_string()),
-                    participant: Some("5511999@s.whatsapp.net".to_string()),
-                }),
-                enc_payload: Some(vec![0u8; 32]),
-                enc_iv: Some(vec![0u8; 12]),
-                secret_enc_type: Some(
-                    wa::message::secret_encrypted_message::SecretEncType::MessageEdit as i32,
-                ),
-                remote_key_id: None,
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("g@g.us".to_string());
+                    proto.from_me = Some(false);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = Some("5511999@s.whatsapp.net".to_string());
+                    proto
+                });
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::MESSAGE_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
         };
         let env = extract_envelope(&msg).expect("recognised");
         assert_eq!(env.target_id(), Some("AC1"));
@@ -614,22 +715,25 @@ mod tests {
 
     #[test]
     fn original_sender_jid_uses_my_jid_for_self_sent_edits() {
-        let msg = wa::Message {
-            secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-                target_message_key: Some(wa::MessageKey {
-                    remote_jid: Some("5510000@s.whatsapp.net".to_string()),
-                    from_me: Some(true),
-                    id: Some("AC1".to_string()),
-                    participant: None,
-                }),
-                enc_payload: Some(vec![0u8; 32]),
-                enc_iv: Some(vec![0u8; 12]),
-                secret_enc_type: Some(
-                    wa::message::secret_encrypted_message::SecretEncType::MessageEdit as i32,
-                ),
-                remote_key_id: None,
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("5510000@s.whatsapp.net".to_string());
+                    proto.from_me = Some(true);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = None;
+                    proto
+                });
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::MESSAGE_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
         };
         let env = extract_envelope(&msg).expect("recognised");
         let my_jid = "5511999:13@s.whatsapp.net".parse::<Jid>().unwrap();
@@ -641,27 +745,134 @@ mod tests {
     }
 
     #[test]
+    fn original_sender_jid_reports_an_unparseable_participant() {
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("g@g.us".to_string());
+                    proto.from_me = Some(false);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = Some("not a jid".to_string());
+                    proto
+                });
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::MESSAGE_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
+        };
+        let env = extract_envelope(&msg).expect("recognised");
+        let my_jid = "5511999@s.whatsapp.net".parse::<Jid>().unwrap();
+        let err = env
+            .original_sender_jid(&my_jid)
+            .expect_err("a malformed participant must not resolve");
+        assert!(matches!(
+            err,
+            MessageEditError::InvalidTargetJid {
+                field: "participant",
+                ..
+            }
+        ));
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    #[test]
+    fn original_sender_jid_reports_a_target_key_without_any_sender() {
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = None;
+                    proto.from_me = Some(false);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = None;
+                    proto
+                });
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::MESSAGE_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
+        };
+        let env = extract_envelope(&msg).expect("recognised");
+        let my_jid = "5511999@s.whatsapp.net".parse::<Jid>().unwrap();
+        let err = env
+            .original_sender_jid(&my_jid)
+            .expect_err("a target key with no sender must not resolve");
+        assert!(matches!(err, MessageEditError::MissingTargetSender));
+    }
+
+    #[test]
+    fn original_sender_jid_reports_an_unparseable_remote_jid() {
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("not a jid".to_string());
+                    proto.from_me = Some(false);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = None;
+                    proto
+                });
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::MESSAGE_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
+        };
+        let env = extract_envelope(&msg).expect("recognised");
+        let my_jid = "5511999@s.whatsapp.net".parse::<Jid>().unwrap();
+        let err = env
+            .original_sender_jid(&my_jid)
+            .expect_err("a malformed remote_jid must not resolve");
+        assert!(matches!(
+            err,
+            MessageEditError::InvalidTargetJid {
+                field: "remoteJid",
+                ..
+            }
+        ));
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    #[test]
     fn original_sender_jid_uses_remote_jid_when_target_not_from_me() {
         // Unit-tests the `resolve_target_sender` remote_jid branch, not a real
         // edit frame: an actual incoming peer edit writes the target key in the
         // editor's frame (from_me=true), so the receive path uses the envelope
         // sender via `original_sender_for_dispatch`, not this resolver.
-        let msg = wa::Message {
-            secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-                target_message_key: Some(wa::MessageKey {
-                    remote_jid: Some("5510000@s.whatsapp.net".to_string()),
-                    from_me: Some(false),
-                    id: Some("AC1".to_string()),
-                    participant: None,
-                }),
-                enc_payload: Some(vec![0u8; 32]),
-                enc_iv: Some(vec![0u8; 12]),
-                secret_enc_type: Some(
-                    wa::message::secret_encrypted_message::SecretEncType::MessageEdit as i32,
-                ),
-                remote_key_id: None,
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("5510000@s.whatsapp.net".to_string());
+                    proto.from_me = Some(false);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = None;
+                    proto
+                });
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::MESSAGE_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
         };
         let env = extract_envelope(&msg).expect("recognised");
         let my_jid = "5511999@s.whatsapp.net".parse::<Jid>().unwrap();
@@ -675,22 +886,25 @@ mod tests {
     fn encrypted_edit_dispatch_resolver_uses_envelope_frame() {
         // The MESSAGE_EDIT-specific consumer API resolves from the envelope
         // frame, ignoring the editor-framed target key (here from_me=true).
-        let msg = wa::Message {
-            secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-                target_message_key: Some(wa::MessageKey {
-                    remote_jid: Some("100000000000001@lid".to_string()),
-                    from_me: Some(true),
-                    id: Some("AC1".to_string()),
-                    participant: None,
-                }),
-                enc_payload: Some(vec![0u8; 32]),
-                enc_iv: Some(vec![0u8; 12]),
-                secret_enc_type: Some(
-                    wa::message::secret_encrypted_message::SecretEncType::MessageEdit as i32,
-                ),
-                remote_key_id: None,
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("100000000000001@lid".to_string());
+                    proto.from_me = Some(true);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = None;
+                    proto
+                });
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::MESSAGE_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
         };
         let env = extract_envelope(&msg).expect("recognised");
         let my_jid = "100000000000001:3@lid".parse::<Jid>().unwrap();
@@ -717,22 +931,26 @@ mod tests {
         // sender to *us*, so the parent messageSecret lookup misses. The editor
         // is always the author (you can only edit your own message), so the
         // sender must come from the envelope frame.
-        let msg = wa::Message {
-            secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-                target_message_key: Some(wa::MessageKey {
-                    remote_jid: Some("100000000000001@lid".to_string()), // our LID (editor's frame)
-                    from_me: Some(true),
-                    id: Some("AC1".to_string()),
-                    participant: None,
-                }),
-                enc_payload: Some(vec![0u8; 32]),
-                enc_iv: Some(vec![0u8; 12]),
-                secret_enc_type: Some(
-                    wa::message::secret_encrypted_message::SecretEncType::MessageEdit as i32,
-                ),
-                remote_key_id: None,
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("100000000000001@lid".to_string()); // our LID (editor's frame)
+
+                    proto.from_me = Some(true);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = None;
+                    proto
+                });
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::MESSAGE_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
         };
         let env = extract_secret_encrypted(&msg).expect("recognised");
         let my_jid = "100000000000001@lid".parse::<Jid>().unwrap();
@@ -750,22 +968,25 @@ mod tests {
     fn message_edit_original_sender_uses_my_jid_for_self_synced_edit() {
         // Our own edit, synced from another linked device: the envelope IS from
         // me, so the original sender is us — device suffix stripped.
-        let msg = wa::Message {
-            secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-                target_message_key: Some(wa::MessageKey {
-                    remote_jid: Some("200000000000002@lid".to_string()),
-                    from_me: Some(true),
-                    id: Some("AC1".to_string()),
-                    participant: None,
-                }),
-                enc_payload: Some(vec![0u8; 32]),
-                enc_iv: Some(vec![0u8; 12]),
-                secret_enc_type: Some(
-                    wa::message::secret_encrypted_message::SecretEncType::MessageEdit as i32,
-                ),
-                remote_key_id: None,
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("200000000000002@lid".to_string());
+                    proto.from_me = Some(true);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = None;
+                    proto
+                });
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::MESSAGE_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
         };
         let env = extract_secret_encrypted(&msg).expect("recognised");
         let my_jid = "100000000000001:3@lid".parse::<Jid>().unwrap();
@@ -783,22 +1004,25 @@ mod tests {
         // Regression guard: poll/event modifications can be authored by someone
         // other than the target's author (e.g. a peer votes on our poll), so the
         // target key stays authoritative for non-edit kinds.
-        let msg = wa::Message {
-            secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-                target_message_key: Some(wa::MessageKey {
-                    remote_jid: Some("g@g.us".to_string()),
-                    from_me: Some(false),
-                    id: Some("AC1".to_string()),
-                    participant: Some("creator@s.whatsapp.net".to_string()),
-                }),
-                enc_payload: Some(vec![0u8; 32]),
-                enc_iv: Some(vec![0u8; 12]),
-                secret_enc_type: Some(
-                    wa::message::secret_encrypted_message::SecretEncType::PollEdit as i32,
-                ),
-                remote_key_id: None,
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("g@g.us".to_string());
+                    proto.from_me = Some(false);
+                    proto.id = Some("AC1".to_string());
+                    proto.participant = Some("creator@s.whatsapp.net".to_string());
+                    proto
+                });
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::POLL_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
         };
         let env = extract_secret_encrypted(&msg).expect("recognised");
         let my_jid = "999@s.whatsapp.net".parse::<Jid>().unwrap();
@@ -815,34 +1039,36 @@ mod tests {
 
     #[test]
     fn extract_envelope_rejects_non_edit_secret_enc_type() {
-        let msg = wa::Message {
-            secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-                target_message_key: Some(wa::MessageKey::default()),
-                enc_payload: Some(vec![0u8; 32]),
-                enc_iv: Some(vec![0u8; 12]),
-                secret_enc_type: Some(
-                    wa::message::secret_encrypted_message::SecretEncType::EventEdit as i32,
-                ),
-                remote_key_id: None,
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some(wa::MessageKey::default());
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 12]);
+                proto.secret_enc_type = Some(SecretEncType::EVENT_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
         };
         assert!(extract_envelope(&msg).is_none());
     }
 
     #[test]
     fn extract_envelope_rejects_invalid_iv_size() {
-        let msg = wa::Message {
-            secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-                target_message_key: Some(wa::MessageKey::default()),
-                enc_payload: Some(vec![0u8; 32]),
-                enc_iv: Some(vec![0u8; 11]),
-                secret_enc_type: Some(
-                    wa::message::secret_encrypted_message::SecretEncType::MessageEdit as i32,
-                ),
-                remote_key_id: None,
-            })),
-            ..Default::default()
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some(wa::MessageKey::default());
+                proto.enc_payload = Some(vec![0u8; 32]);
+                proto.enc_iv = Some(vec![0u8; 11]);
+                proto.secret_enc_type = Some(SecretEncType::MESSAGE_EDIT);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
         };
         assert!(extract_envelope(&msg).is_none());
     }
@@ -853,7 +1079,7 @@ mod tests {
         // bare primary error when no fallback is run, or a combined
         // "edit decrypt failed: primary=...; fallback=..." when both attempts
         // run. We use that to assert the dedup path.
-        let secret = [0xAAu8; 32];
+        let secret = crate::MessageSecret::from_bytes([0xAAu8; 32]);
         let real_ctx = MessageEditContext {
             original_msg_id: "ID",
             original_sender_jid: "5511777@s.whatsapp.net",
@@ -889,21 +1115,34 @@ mod tests {
         let rewrap = rewrap_as_legacy_edit(dec).expect("present");
         let edited = rewrap
             .protocol_message
-            .as_ref()
-            .and_then(|pm| pm.edited_message.as_ref())
+            .as_option()
+            .and_then(|pm| pm.edited_message.as_option())
             .and_then(|m| m.conversation.as_deref());
         assert_eq!(edited, Some("edited"));
         assert_eq!(
-            rewrap.protocol_message.as_ref().and_then(|pm| pm.r#type),
-            Some(wa::message::protocol_message::Type::MessageEdit as i32)
+            rewrap.protocol_message.as_option().and_then(|pm| pm.r#type),
+            Some(wa::message::protocol_message::Type::MESSAGE_EDIT)
         );
     }
 
     #[test]
+    fn rewrap_rejects_other_protocol_kinds_carrying_an_edited_message() {
+        // A matching key plus an edited_message must not relabel a
+        // REVOKE (or an untyped protocol message) as a validated edit.
+        for kind in [Some(wa::message::protocol_message::Type::REVOKE), None] {
+            let mut dec = inner("edited");
+            dec.protocol_message.as_option_mut().unwrap().r#type = kind;
+            assert!(rewrap_as_legacy_edit(dec).is_none(), "kind {kind:?}");
+        }
+        assert!(rewrap_as_legacy_edit(inner("edited")).is_some());
+    }
+
+    #[test]
     fn rewrap_returns_none_when_inner_missing_edit() {
-        let m = wa::Message {
-            protocol_message: Some(Box::new(wa::message::ProtocolMessage::default())),
-            ..Default::default()
+        let m = {
+            let mut proto_ = wa::Message::default();
+            proto_.protocol_message = MessageField::some(wa::message::ProtocolMessage::default());
+            proto_
         };
         assert!(rewrap_as_legacy_edit(m).is_none());
     }
@@ -911,30 +1150,35 @@ mod tests {
     use wa::message::secret_encrypted_message::SecretEncType;
 
     fn secret_msg(enc_type: SecretEncType, payload: Vec<u8>, iv: Vec<u8>) -> wa::Message {
-        wa::Message {
-            secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-                target_message_key: Some(wa::MessageKey {
-                    remote_jid: Some("5510000@s.whatsapp.net".to_string()),
-                    from_me: Some(false),
-                    id: Some("PARENT1".to_string()),
-                    participant: None,
-                }),
-                enc_payload: Some(payload),
-                enc_iv: Some(iv),
-                secret_enc_type: Some(enc_type as i32),
-                remote_key_id: None,
-            })),
-            ..Default::default()
+        {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("5510000@s.whatsapp.net".to_string());
+                    proto.from_me = Some(false);
+                    proto.id = Some("PARENT1".to_string());
+                    proto.participant = None;
+                    proto
+                });
+                proto.enc_payload = Some(payload);
+                proto.enc_iv = Some(iv);
+                proto.secret_enc_type = Some(enc_type);
+                proto.remote_key_id = None;
+                proto
+            });
+            proto
         }
     }
 
     #[test]
     fn extract_secret_encrypted_recognises_all_supported_kinds() {
         for (t, k) in [
-            (SecretEncType::EventEdit, SecretEncKind::EventEdit),
-            (SecretEncType::MessageEdit, SecretEncKind::MessageEdit),
-            (SecretEncType::PollEdit, SecretEncKind::PollEdit),
-            (SecretEncType::PollAddOption, SecretEncKind::PollAddOption),
+            (SecretEncType::EVENT_EDIT, SecretEncKind::EventEdit),
+            (SecretEncType::MESSAGE_EDIT, SecretEncKind::MessageEdit),
+            (SecretEncType::POLL_EDIT, SecretEncKind::PollEdit),
+            (SecretEncType::POLL_ADD_OPTION, SecretEncKind::PollAddOption),
         ] {
             let msg = secret_msg(t, vec![0u8; 32], vec![0u8; 12]);
             let env = extract_secret_encrypted(&msg).expect("recognised");
@@ -945,7 +1189,7 @@ mod tests {
 
     #[test]
     fn extract_secret_encrypted_rejects_unsupported_kinds() {
-        for t in [SecretEncType::MessageSchedule, SecretEncType::Unknown] {
+        for t in [SecretEncType::MESSAGE_SCHEDULE, SecretEncType::UNKNOWN] {
             let msg = secret_msg(t, vec![0u8; 32], vec![0u8; 12]);
             assert!(extract_secret_encrypted(&msg).is_none());
         }
@@ -955,27 +1199,28 @@ mod tests {
     fn extract_envelope_still_only_matches_message_edit() {
         // The MESSAGE_EDIT-specific helper must ignore other kinds even though
         // the general extractor accepts them.
-        let poll = secret_msg(SecretEncType::PollEdit, vec![0u8; 32], vec![0u8; 12]);
+        let poll = secret_msg(SecretEncType::POLL_EDIT, vec![0u8; 32], vec![0u8; 12]);
         assert!(extract_envelope(&poll).is_none());
         assert!(extract_secret_encrypted(&poll).is_some());
 
-        let edit = secret_msg(SecretEncType::MessageEdit, vec![0u8; 32], vec![0u8; 12]);
+        let edit = secret_msg(SecretEncType::MESSAGE_EDIT, vec![0u8; 32], vec![0u8; 12]);
         assert!(extract_envelope(&edit).is_some());
     }
 
     #[test]
     fn decrypt_secret_encrypted_roundtrip_poll_edit() {
-        use prost::Message as _;
         use wacore::secret_enc_addon::{AddonContext, encrypt_addon};
+        use waproto::protobuf::Message as _;
 
-        let secret = [0x63u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x63u8; 32]);
         let parent_id = "PARENT1";
         let creator: Jid = "5510000@s.whatsapp.net".parse().unwrap();
         let actor: Jid = "5511111@s.whatsapp.net".parse().unwrap();
 
-        let payload = wa::Message {
-            conversation: Some("poll edited".to_string()),
-            ..Default::default()
+        let payload = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("poll edited".to_string());
+            proto
         }
         .encode_to_vec();
         let (enc, iv) = encrypt_addon(
@@ -991,10 +1236,12 @@ mod tests {
         .unwrap();
 
         let msg = {
-            let mut m = secret_msg(SecretEncType::PollEdit, enc, iv.to_vec());
+            let mut m = secret_msg(SecretEncType::POLL_EDIT, enc, iv.to_vec());
             // creator is the parent's remote_jid (1:1 incoming).
-            if let Some(sec) = m.secret_encrypted_message.as_mut() {
-                sec.target_message_key.as_mut().unwrap().remote_jid = Some(creator.to_string());
+            if let Some(sec) = m.secret_encrypted_message.as_option_mut()
+                && let Some(key) = sec.target_message_key.as_option_mut()
+            {
+                key.remote_jid = Some(creator.to_string());
             }
             m
         };
@@ -1024,33 +1271,40 @@ mod enc_addon_tests {
     use super::*;
 
     fn key(id: &str) -> wa::MessageKey {
-        wa::MessageKey {
-            id: Some(id.to_string()),
-            ..Default::default()
+        {
+            let mut proto = wa::MessageKey::default();
+            proto.id = Some(id.to_string());
+            proto
         }
     }
 
     #[test]
     fn extract_recognises_enc_reaction_and_comment_envelopes() {
-        let reaction = wa::Message {
-            enc_reaction_message: Some(Box::new(wa::message::EncReactionMessage {
-                target_message_key: Some(key("PARENT1")),
-                enc_payload: Some(vec![0; 32]),
-                enc_iv: Some(vec![0; 12]),
-            })),
-            ..Default::default()
+        let reaction = {
+            let mut proto = wa::Message::default();
+            proto.enc_reaction_message = MessageField::some({
+                let mut proto = wa::message::EncReactionMessage::default();
+                proto.target_message_key = MessageField::some(key("PARENT1"));
+                proto.enc_payload = Some(vec![0; 32]);
+                proto.enc_iv = Some(vec![0; 12]);
+                proto
+            });
+            proto
         };
         let env = extract_secret_encrypted(&reaction).expect("reaction recognised");
         assert_eq!(env.kind, SecretEncKind::EncReaction);
         assert_eq!(env.target_id(), Some("PARENT1"));
 
-        let comment = wa::Message {
-            enc_comment_message: Some(Box::new(wa::message::EncCommentMessage {
-                target_message_key: Some(key("PARENT2")),
-                enc_payload: Some(vec![0; 32]),
-                enc_iv: Some(vec![0; 12]),
-            })),
-            ..Default::default()
+        let comment = {
+            let mut proto = wa::Message::default();
+            proto.enc_comment_message = MessageField::some({
+                let mut proto = wa::message::EncCommentMessage::default();
+                proto.target_message_key = MessageField::some(key("PARENT2"));
+                proto.enc_payload = Some(vec![0; 32]);
+                proto.enc_iv = Some(vec![0; 12]);
+                proto
+            });
+            proto
         };
         let env = extract_secret_encrypted(&comment).expect("comment recognised");
         assert_eq!(env.kind, SecretEncKind::EncComment);
@@ -1059,30 +1313,36 @@ mod enc_addon_tests {
 
     #[test]
     fn extract_rejects_malformed_enc_reaction_envelope() {
-        let bad_iv = wa::Message {
-            enc_reaction_message: Some(Box::new(wa::message::EncReactionMessage {
-                target_message_key: Some(key("PARENT1")),
-                enc_payload: Some(vec![0; 32]),
-                enc_iv: Some(vec![0; 8]),
-            })),
-            ..Default::default()
+        let bad_iv = {
+            let mut proto = wa::Message::default();
+            proto.enc_reaction_message = MessageField::some({
+                let mut proto = wa::message::EncReactionMessage::default();
+                proto.target_message_key = MessageField::some(key("PARENT1"));
+                proto.enc_payload = Some(vec![0; 32]);
+                proto.enc_iv = Some(vec![0; 8]);
+                proto
+            });
+            proto
         };
         assert!(extract_secret_encrypted(&bad_iv).is_none());
 
-        let no_key = wa::Message {
-            enc_reaction_message: Some(Box::new(wa::message::EncReactionMessage {
-                target_message_key: None,
-                enc_payload: Some(vec![0; 32]),
-                enc_iv: Some(vec![0; 12]),
-            })),
-            ..Default::default()
+        let no_key = {
+            let mut proto = wa::Message::default();
+            proto.enc_reaction_message = MessageField::some({
+                let mut proto = wa::message::EncReactionMessage::default();
+                proto.target_message_key = MessageField::none();
+                proto.enc_payload = Some(vec![0; 32]);
+                proto.enc_iv = Some(vec![0; 12]);
+                proto
+            });
+            proto
         };
         assert!(extract_secret_encrypted(&no_key).is_none());
     }
 
     #[test]
     fn enc_reaction_decrypts_via_kind_dispatch_with_fallback() {
-        let secret = [0x21u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x21u8; 32]);
         let author: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
         let author_lid: Jid = "111111111111111@lid".parse().unwrap();
         let reactor: Jid = "5511000000002@s.whatsapp.net".parse().unwrap();
@@ -1111,7 +1371,7 @@ mod enc_addon_tests {
             None,
         )
         .expect("fallback identity must decrypt");
-        let rm = out.reaction_message.expect("reaction shape");
+        let rm = out.reaction_message.into_option().expect("reaction shape");
         assert_eq!(rm.text.as_deref(), Some("\u{2764}"));
 
         // Without a distinct fallback the primary error surfaces.
@@ -1156,7 +1416,7 @@ mod enc_addon_tests {
         .expect("primary-author + fallback-modifier combination must decrypt");
         assert_eq!(
             out.reaction_message
-                .as_ref()
+                .as_option()
                 .and_then(|r| r.text.as_deref()),
             Some("\u{1F44D}")
         );
@@ -1164,15 +1424,17 @@ mod enc_addon_tests {
 
     #[test]
     fn enc_comment_decrypts_to_inner_body() {
-        let secret = [0x22u8; 32];
+        let secret = crate::MessageSecret::from_bytes([0x22u8; 32]);
         let author: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
         let commenter: Jid = "5511000000002@s.whatsapp.net".parse().unwrap();
-        let body = wa::Message {
-            extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-                text: Some("hi".to_string()),
-                ..Default::default()
-            })),
-            ..Default::default()
+        let body = {
+            let mut proto = wa::Message::default();
+            proto.extended_text_message = MessageField::some({
+                let mut proto = wa::message::ExtendedTextMessage::default();
+                proto.text = Some("hi".to_string());
+                proto
+            });
+            proto
         };
         let (enc, iv) = wacore::comment::encrypt_comment_with_secret(
             &body,
@@ -1195,7 +1457,7 @@ mod enc_addon_tests {
         .expect("comment decrypts");
         assert_eq!(
             out.extended_text_message
-                .as_ref()
+                .as_option()
                 .and_then(|m| m.text.as_deref()),
             Some("hi")
         );

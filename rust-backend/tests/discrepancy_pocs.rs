@@ -12,12 +12,14 @@ use waproto::whatsapp as wa;
 
 #[test]
 fn regression_a1_revoked_reaction_returns_sender_revoke() {
-    let msg = wa::Message {
-        reaction_message: Some(Box::new(wa::message::ReactionMessage {
-            text: Some(String::new()),
-            ..Default::default()
-        })),
-        ..Default::default()
+    let msg = {
+        let mut proto = wa::Message::default();
+        proto.reaction_message = waproto::protobuf::MessageField::some({
+            let mut proto = wa::message::ReactionMessage::default();
+            proto.text = Some(String::new());
+            proto
+        });
+        proto
     };
     assert_eq!(
         EditAttribute::infer_from_message(&msg),
@@ -27,16 +29,19 @@ fn regression_a1_revoked_reaction_returns_sender_revoke() {
 
 #[test]
 fn regression_a1_keep_in_chat_undo_returns_sender_revoke() {
-    let msg = wa::Message {
-        keep_in_chat_message: Some(Box::new(wa::message::KeepInChatMessage {
-            key: Some(wa::MessageKey {
-                from_me: Some(true),
-                ..Default::default()
-            }),
-            keep_type: Some(wa::KeepType::UndoKeepForAll as i32),
-            ..Default::default()
-        })),
-        ..Default::default()
+    let msg = {
+        let mut proto = wa::Message::default();
+        proto.keep_in_chat_message = waproto::protobuf::MessageField::some({
+            let mut proto = wa::message::KeepInChatMessage::default();
+            proto.key = waproto::protobuf::MessageField::some({
+                let mut proto = wa::MessageKey::default();
+                proto.from_me = Some(true);
+                proto
+            });
+            proto.keep_type = Some(wa::KeepType::UNDO_KEEP_FOR_ALL);
+            proto
+        });
+        proto
     };
     assert_eq!(
         EditAttribute::infer_from_message(&msg),
@@ -46,14 +51,15 @@ fn regression_a1_keep_in_chat_undo_returns_sender_revoke() {
 
 #[test]
 fn regression_a1_secret_encrypted_message_edit_returns_message_edit() {
-    let msg = wa::Message {
-        secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-            secret_enc_type: Some(
-                wa::message::secret_encrypted_message::SecretEncType::MessageEdit as i32,
-            ),
-            ..Default::default()
-        })),
-        ..Default::default()
+    let msg = {
+        let mut proto = wa::Message::default();
+        proto.secret_encrypted_message = waproto::protobuf::MessageField::some({
+            let mut proto = wa::message::SecretEncryptedMessage::default();
+            proto.secret_enc_type =
+                Some(wa::message::secret_encrypted_message::SecretEncType::MESSAGE_EDIT);
+            proto
+        });
+        proto
     };
     assert_eq!(
         EditAttribute::infer_from_message(&msg),
@@ -63,14 +69,15 @@ fn regression_a1_secret_encrypted_message_edit_returns_message_edit() {
 
 #[test]
 fn regression_a1_secret_encrypted_event_edit_returns_message_edit() {
-    let msg = wa::Message {
-        secret_encrypted_message: Some(Box::new(wa::message::SecretEncryptedMessage {
-            secret_enc_type: Some(
-                wa::message::secret_encrypted_message::SecretEncType::EventEdit as i32,
-            ),
-            ..Default::default()
-        })),
-        ..Default::default()
+    let msg = {
+        let mut proto = wa::Message::default();
+        proto.secret_encrypted_message = waproto::protobuf::MessageField::some({
+            let mut proto = wa::message::SecretEncryptedMessage::default();
+            proto.secret_enc_type =
+                Some(wa::message::secret_encrypted_message::SecretEncType::EVENT_EDIT);
+            proto
+        });
+        proto
     };
     assert_eq!(
         EditAttribute::infer_from_message(&msg),
@@ -105,7 +112,8 @@ fn regression_a5_useragent_phone_id_is_omitted_by_default() {
     let mut device = Device::new();
     device.pn = Some("5511999999999@s.whatsapp.net".parse().unwrap());
 
-    let user_agent = device.get_client_payload().user_agent.unwrap();
+    let payload = device.get_client_payload();
+    let user_agent = payload.user_agent.as_option().unwrap();
     assert!(
         user_agent.phone_id.is_none(),
         "phone_id must stay unset on the wire (WA Web never assigns UserAgent.phoneId)"
@@ -122,7 +130,12 @@ fn regression_a5_useragent_phone_id_can_be_overridden() {
     device.pn = Some("5511999999999@s.whatsapp.net".parse().unwrap());
 
     assert_eq!(
-        device.get_client_payload().user_agent.unwrap().phone_id,
+        device
+            .get_client_payload()
+            .user_agent
+            .into_option()
+            .unwrap()
+            .phone_id,
         Some("deadbeef-0000-0000-0000-000000000000".to_string()),
     );
 }
@@ -131,7 +144,8 @@ fn regression_a5_useragent_phone_id_can_be_overridden() {
 fn regression_a5_useragent_locale_is_configurable_and_default_is_country_code() {
     let mut device = Device::new();
     device.pn = Some("5511999999999@s.whatsapp.net".parse().unwrap());
-    let ua = device.get_client_payload().user_agent.unwrap();
+    let payload = device.get_client_payload();
+    let ua = payload.user_agent.as_option().unwrap();
     assert_eq!(ua.locale_language_iso6391.as_deref(), Some("en"));
     assert_eq!(ua.locale_country_iso31661_alpha2.as_deref(), Some("US"));
 
@@ -141,7 +155,8 @@ fn regression_a5_useragent_locale_is_configurable_and_default_is_country_code() 
     let mut device = Device::new();
     device.set_client_profile(profile);
     device.pn = Some("5511999999999@s.whatsapp.net".parse().unwrap());
-    let ua = device.get_client_payload().user_agent.unwrap();
+    let payload = device.get_client_payload();
+    let ua = payload.user_agent.as_option().unwrap();
     assert_eq!(ua.locale_language_iso6391.as_deref(), Some("pt"));
     assert_eq!(ua.locale_country_iso31661_alpha2.as_deref(), Some("BR"));
 }
@@ -194,9 +209,29 @@ fn regression_a11_history_sync_config_advertises_support_flags() {
     assert_eq!(cfg.support_group_history, Some(true));
     assert_eq!(cfg.support_manus_history, Some(true));
     assert_eq!(cfg.support_hatch_history, Some(true));
+    assert_eq!(cfg.support_call_log_history, Some(true));
 
-    // Platform-gated in WA Web: only Windows clients advertise it.
-    assert_eq!(cfg.support_call_log_history, Some(false));
+    // Travels with `require_full_sync`; see the branch table on DEVICE_PROPS.
+    assert_eq!(cfg.full_sync_days_limit, None);
+}
+
+// A11b. DeviceProps defaults stay on the browser row of the branch table
+// documented on `DEVICE_PROPS`. The two fields move off one flag in WA Web,
+// so this pins them together — neither may drift alone.
+
+#[test]
+fn regression_a11b_default_device_props_request_a_recent_sync() {
+    let props = &*wacore::store::device::DEVICE_PROPS;
+
+    assert_eq!(props.require_full_sync, Some(false));
+    assert_eq!(
+        props
+            .history_sync_config
+            .as_option()
+            .expect("history_sync_config")
+            .full_sync_days_limit,
+        None,
+    );
 }
 
 // A7. value-MAC matches WA Web bytewise (u8 packed at offset 7 of 8-byte buf).
@@ -227,7 +262,7 @@ fn wa_web_value_mac(
 fn regression_a7_content_mac_matches_wa_web_at_short_key_id() {
     use wacore::appstate::hash::generate_content_mac;
 
-    let op = wa::syncd_mutation::SyncdOperation::Set;
+    let op = wa::syncd_mutation::SyncdOperation::SET;
     let key = [7u8; 32];
     let key_id = vec![0u8, 0, 0, 0, 42, 1]; // 6 bytes, ad.length = 7
     let data = b"some-value";
@@ -243,7 +278,7 @@ fn regression_a7_content_mac_matches_wa_web_at_wrap_boundary() {
 
     // ad.length = 256: WA Web encodes octet[7] = 0; the pre-fix Rust code
     // encoded [0,0,0,0,0,0,1,0] (256 BE), which differed.
-    let op = wa::syncd_mutation::SyncdOperation::Set;
+    let op = wa::syncd_mutation::SyncdOperation::SET;
     let key = [9u8; 32];
     let key_id = vec![0xAA; 255];
     let data = b"x";
@@ -309,18 +344,18 @@ fn build_media_payload(media_key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
     type HmacSha256 = hmac::Hmac<sha2::Sha256>;
 
-    let (iv, cipher_key, mac_key) = wacore::download::DownloadUtils::get_media_keys(
+    let keys = wacore::download::DownloadUtils::get_media_keys(
         media_key,
         wacore::download::MediaType::Image,
     )
     .unwrap();
 
-    let mut ct = Aes256CbcEnc::new_from_slices(&cipher_key, &iv)
+    let mut ct = Aes256CbcEnc::new_from_slices(keys.cipher_key.as_bytes(), keys.iv.as_bytes())
         .unwrap()
         .encrypt_padded_vec::<Pkcs7>(plaintext);
 
-    let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(&mac_key).unwrap();
-    mac.update(&iv);
+    let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(keys.mac_key.as_bytes()).unwrap();
+    mac.update(keys.iv.as_bytes());
     mac.update(&ct);
     let tag = mac.finalize().into_bytes();
     ct.extend_from_slice(&tag[..10]);

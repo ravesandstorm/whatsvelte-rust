@@ -51,6 +51,7 @@
 
 use crate::WireEnum;
 use crate::iq::spec::IqSpec;
+use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
 use crate::types::message::AddressingMode;
 use wacore_binary::builder::NodeBuilder;
@@ -151,14 +152,19 @@ pub enum PrivacyValue {
     Other(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "category", error = "PrivacySettingsParseError")]
 pub struct PrivacySetting {
+    #[attr(name = "name", string_enum)]
     pub category: PrivacyCategory,
+    #[attr(name = "value", string_enum)]
     pub value: PrivacyValue,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "privacy", error = "PrivacySettingsParseError")]
 pub struct PrivacySettingsResponse {
+    #[child(name = "category")]
     pub settings: Vec<PrivacySetting>,
 }
 
@@ -185,54 +191,68 @@ impl PrivacySettingsSpec {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PrivacySettingsParseError {
+    #[error("{0}")]
+    Node(#[from] crate::iq::node::IqParseError),
+    #[error("missing name in category")]
+    MissingCategoryName,
+    #[error("missing value in category")]
+    MissingCategoryValue,
+    // A formatted message, not the typed error. `ProtocolNodeError` carries a
+    // `BinaryError` with an `io::Error`, which is not `UnwindSafe`. Storing it
+    // typed would remove `UnwindSafe` from this enum.
+    #[error("{0}")]
+    Protocol(String),
+}
+
+impl crate::protocol::ProtocolNodeErrorFactory for PrivacySettingsParseError {
+    fn from_node_error(_tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
+        match error {
+            crate::protocol::ProtocolNodeError::MissingAttribute { name: "name" } => {
+                Self::MissingCategoryName
+            }
+            crate::protocol::ProtocolNodeError::MissingAttribute { name: "value" } => {
+                Self::MissingCategoryValue
+            }
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+}
+
 impl IqSpec for PrivacySettingsSpec {
     type Response = PrivacySettingsResponse;
+    type Error = PrivacySettingsParseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         InfoQuery::get(
             PRIVACY_NAMESPACE,
             Jid::new("", Server::Pn),
             Some(NodeContent::Nodes(vec![
-                NodeBuilder::new("privacy").build(),
+                PrivacySettingsResponse::default().into_node(),
             ])),
         )
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
-        use crate::iq::node::{optional_attr, required_child};
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        use crate::iq::node::required_child;
 
         let privacy_node = required_child(response, "privacy")?;
-
-        let mut settings = Vec::new();
-        for child in privacy_node.get_children_by_tag("category") {
-            let name = optional_attr(child, "name")
-                .ok_or_else(|| anyhow::anyhow!("missing name in category"))?;
-            let value = optional_attr(child, "value")
-                .ok_or_else(|| anyhow::anyhow!("missing value in category"))?;
-
-            settings.push(PrivacySetting {
-                category: PrivacyCategory::from(name.as_ref()),
-                value: PrivacyValue::from(value.as_ref()),
-            });
-        }
-
-        Ok(PrivacySettingsResponse { settings })
+        PrivacySettingsResponse::try_from_node_ref(privacy_node)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireEnum)]
-pub enum DisallowedListAction {
-    #[wire_default]
-    #[wire = "add"]
-    Add,
-    #[wire = "remove"]
-    Remove,
-}
+pub use crate::types::wire_enums::DisallowedListAction;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "user")]
 pub struct DisallowedListUserEntry {
+    #[attr(name = "action", string_enum)]
     pub action: DisallowedListAction,
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
+    #[attr(name = "pn_jid", jid, optional)]
     pub pn_jid: Option<Jid>,
 }
 
@@ -292,6 +312,7 @@ impl SetPrivacySettingSpec {
 
 impl IqSpec for SetPrivacySettingSpec {
     type Response = SetPrivacySettingResponse;
+    type Error = std::convert::Infallible;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         let mut category_node = NodeBuilder::new("category")
@@ -306,15 +327,7 @@ impl IqSpec for SetPrivacySettingSpec {
             let user_nodes: Vec<Node> = update
                 .users
                 .iter()
-                .map(|entry| {
-                    let mut user = NodeBuilder::new("user")
-                        .attr("action", entry.action.as_str())
-                        .attr("jid", &entry.jid);
-                    if let Some(ref pn) = entry.pn_jid {
-                        user = user.attr("pn_jid", pn);
-                    }
-                    user.build()
-                })
+                .map(|entry| entry.clone().into_node())
                 .collect();
 
             category_node = category_node.children(user_nodes);
@@ -332,7 +345,7 @@ impl IqSpec for SetPrivacySettingSpec {
 
     /// Parse the SET response. WA Web's `setPrivacyParser` extracts `{name, value, dhash}`
     /// per category; we only need the dhash for disallowed-list conflict resolution.
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         use crate::iq::node::optional_attr;
 
         let dhash = response.get_optional_child("privacy").and_then(|privacy| {
@@ -366,6 +379,7 @@ impl SetDefaultDisappearingModeSpec {
 
 impl IqSpec for SetDefaultDisappearingModeSpec {
     type Response = ();
+    type Error = std::convert::Infallible;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         InfoQuery::set(
@@ -379,7 +393,7 @@ impl IqSpec for SetDefaultDisappearingModeSpec {
         )
     }
 
-    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         Ok(())
     }
 }
@@ -518,6 +532,152 @@ mod tests {
 
         assert_eq!(result.settings[8].category, PrivacyCategory::DefenseMode);
         assert_eq!(result.settings[8].value, PrivacyValue::Off);
+    }
+
+    // --- Malformed response tests ---
+    //
+    // Every field below is server-controlled, so each rejection branch needs a
+    // test: accepting a half-filled `<category>` would surface a privacy setting
+    // the server never actually reported.
+
+    #[test]
+    fn test_privacy_settings_parse_response_rejects_missing_privacy_child() {
+        let spec = PrivacySettingsSpec::new();
+        let response = NodeBuilder::new("iq").attr("type", "result").build();
+
+        let err = spec
+            .parse_response(&response.as_node_ref())
+            .expect_err("a response without <privacy> must be a hard error");
+        assert!(err.to_string().contains("<privacy> child not found"));
+        assert!(matches!(
+            err,
+            PrivacySettingsParseError::Node(crate::iq::node::IqParseError::MissingChild { .. })
+        ));
+    }
+
+    #[test]
+    fn test_privacy_settings_parse_response_rejects_category_without_name() {
+        let spec = PrivacySettingsSpec::new();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("privacy")
+                .children([NodeBuilder::new("category").attr("value", "all").build()])
+                .build()])
+            .build();
+
+        let err = spec
+            .parse_response(&response.as_node_ref())
+            .expect_err("a nameless category cannot be mapped to a setting");
+        assert!(err.to_string().contains("missing name in category"));
+        assert!(matches!(
+            err,
+            PrivacySettingsParseError::MissingCategoryName
+        ));
+    }
+
+    #[test]
+    fn test_privacy_settings_parse_response_rejects_category_without_value() {
+        let spec = PrivacySettingsSpec::new();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("privacy")
+                .children([NodeBuilder::new("category").attr("name", "last").build()])
+                .build()])
+            .build();
+
+        let err = spec
+            .parse_response(&response.as_node_ref())
+            .expect_err("a valueless category cannot be mapped to a setting");
+        assert!(err.to_string().contains("missing value in category"));
+        assert!(matches!(
+            err,
+            PrivacySettingsParseError::MissingCategoryValue
+        ));
+    }
+
+    #[test]
+    fn test_privacy_settings_parse_response_fails_on_first_bad_category() {
+        // A good category ahead of a bad one must not mask the failure.
+        let spec = PrivacySettingsSpec::new();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("privacy")
+                .children([
+                    NodeBuilder::new("category")
+                        .attr("name", "last")
+                        .attr("value", "all")
+                        .build(),
+                    NodeBuilder::new("category").attr("name", "status").build(),
+                ])
+                .build()])
+            .build();
+
+        let err = spec
+            .parse_response(&response.as_node_ref())
+            .expect_err("one malformed category fails the whole response");
+        assert!(err.to_string().contains("missing value in category"));
+    }
+
+    #[test]
+    fn test_privacy_settings_parse_response_tolerates_empty_and_unknown() {
+        let spec = PrivacySettingsSpec::new();
+
+        // An empty <privacy> is a valid (if unusual) answer, not an error.
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("privacy").build()])
+            .build();
+        let result = spec.parse_response(&response.as_node_ref()).unwrap();
+        assert!(result.settings.is_empty());
+
+        // Unknown names/values fall through to the WireEnum fallbacks so a new
+        // server-side category does not break the whole fetch.
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("privacy")
+                .children([
+                    NodeBuilder::new("unexpected").build(),
+                    NodeBuilder::new("category")
+                        .attr("name", "brand_new")
+                        .attr("value", "brand_new_value")
+                        .build(),
+                ])
+                .build()])
+            .build();
+        let result = spec.parse_response(&response.as_node_ref()).unwrap();
+        assert_eq!(result.settings.len(), 1);
+        assert_eq!(
+            result.settings[0].category,
+            PrivacyCategory::Other("brand_new".to_string())
+        );
+        assert_eq!(
+            result.settings[0].value,
+            PrivacyValue::Other("brand_new_value".to_string())
+        );
+    }
+
+    #[test]
+    fn test_set_privacy_parse_response_tolerates_missing_nodes() {
+        // The SET response only mines an optional dhash, so a bare <iq> or an
+        // empty <privacy> must yield None rather than an error.
+        let spec = SetPrivacySettingSpec::new(PrivacyCategory::Last, PrivacyValue::All);
+
+        for response in [
+            NodeBuilder::new("iq").attr("type", "result").build(),
+            NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("privacy").build()])
+                .build(),
+            NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("privacy")
+                    .children([NodeBuilder::new("category").build()])
+                    .build()])
+                .build(),
+        ] {
+            let result = spec.parse_response(&response.as_node_ref()).unwrap();
+            assert!(result.dhash.is_none());
+        }
     }
 
     #[test]

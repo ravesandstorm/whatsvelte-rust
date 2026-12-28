@@ -2,8 +2,10 @@ use crate::error::{NoiseError, Result};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use wacore_libsignal::crypto::{
-    GcmInPlaceBuffer, TransportAead, aes_256_gcm_decrypt, aes_256_gcm_encrypt, transport_aead,
+    GcmInPlaceBuffer, RustCryptoProvider, TransportAead, TransportAeadFactory, aes_256_gcm_decrypt,
+    aes_256_gcm_encrypt,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 /// Buffer kinds accepted by [`NoiseCipher::decrypt_in_place_with_counter`].
 /// Both `Vec<u8>` and `bytes::BytesMut` satisfy this via [`GcmInPlaceBuffer`].
@@ -24,18 +26,22 @@ const TAG_LEN: usize = 16;
 /// A cipher wrapper that encapsulates AES-256-GCM encryption/decryption
 /// with counter-based IV generation.
 pub struct NoiseCipher {
-    /// Connection-lifetime AEAD from the provider hook: the transport key is
-    /// fixed, so the default RustCrypto path precomputes the AES key schedule
-    /// and the GHASH subkey once instead of on every frame; custom providers
-    /// keep observing transport crypto through the trait default.
+    /// Owned connection-lifetime AEAD. The default provider prepares its AES
+    /// key schedule once; an explicitly supplied provider owns its own context.
     aead: Box<dyn TransportAead>,
 }
 
 impl NoiseCipher {
     /// Creates a new cipher from a 32-byte key.
     pub fn new(key: &[u8; 32]) -> Result<Self> {
+        Self::with_provider(key, &RustCryptoProvider)
+    }
+
+    /// Prepare a cipher with a caller-selected provider, without process-wide
+    /// mutable configuration. The returned AEAD owns its key material.
+    pub fn with_provider(key: &[u8; 32], provider: &dyn TransportAeadFactory) -> Result<Self> {
         Ok(Self {
-            aead: transport_aead(key).map_err(NoiseError::Encrypt)?,
+            aead: provider.transport_aead(key).map_err(NoiseError::Encrypt)?,
         })
     }
 
@@ -48,13 +54,18 @@ impl NoiseCipher {
         self.aead
             .encrypt_in_place(&iv, b"", &mut out)
             .map_err(NoiseError::Encrypt)?;
+        if out.len() != plaintext.len() + TAG_LEN {
+            return Err(NoiseError::Encrypt(
+                wacore_libsignal::crypto::CryptoProviderError::BackendFailed,
+            ));
+        }
         Ok(out)
     }
 
     /// Encrypts plaintext in-place within the provided buffer: on entry `buffer`
     /// holds the plaintext; on return it holds ciphertext + 16-byte tag.
     /// Preserves the buffer's allocated capacity across calls.
-    /// Accepts any [`NoiseBuffer`] (`Vec<u8>` or `bytes::BytesMut`).
+    /// Accepts any `NoiseBuffer` (`Vec<u8>` or `bytes::BytesMut`).
     pub fn encrypt_in_place_with_counter<B: NoiseBuffer>(
         &self,
         counter: u32,
@@ -68,7 +79,7 @@ impl NoiseCipher {
 
     /// Decrypts ciphertext (with 16-byte tag appended) in-place within the
     /// provided buffer. On return, `buffer` holds the plaintext (tag removed).
-    /// Accepts any [`NoiseBuffer`] (`Vec<u8>` or `bytes::BytesMut`).
+    /// Accepts any `NoiseBuffer` (`Vec<u8>` or `bytes::BytesMut`).
     /// Zero allocations with the default [`wacore_libsignal::crypto::RustCryptoProvider`].
     pub fn decrypt_in_place_with_counter<B: NoiseBuffer>(
         &self,
@@ -102,6 +113,19 @@ pub struct NoiseState {
     counter: u32,
 }
 
+impl Zeroize for NoiseState {
+    fn zeroize(&mut self) {
+        self.salt.zeroize();
+        self.key.zeroize();
+    }
+}
+
+impl Drop for NoiseState {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl NoiseState {
     /// Returns the current hash state.
     pub fn hash(&self) -> &[u8; 32] {
@@ -118,7 +142,12 @@ impl NoiseState {
     /// Per Noise spec § 5.2: when `protocol_name` is ≤ HASHLEN bytes, append
     /// zero bytes to make HASHLEN; otherwise hash with SHA256.
     pub fn new(pattern: impl AsRef<[u8]>, prologue: &[u8]) -> Result<Self> {
-        let pattern = pattern.as_ref();
+        Self::new_inner(pattern.as_ref(), prologue)
+    }
+
+    // The generic shell above is instantiated once per argument type at the
+    // call sites; the body lives here so it is compiled once.
+    fn new_inner(pattern: &[u8], prologue: &[u8]) -> Result<Self> {
         let h: [u8; 32] = if pattern.len() <= 32 {
             let mut h = [0u8; 32];
             h[..pattern.len()].copy_from_slice(pattern);
@@ -202,6 +231,8 @@ impl NoiseState {
     pub fn mix_key(&mut self, input_key_material: &[u8]) -> Result<()> {
         self.counter = 0;
         let (new_salt, new_key) = self.extract_and_expand(Some(input_key_material))?;
+        self.salt.zeroize();
+        self.key.zeroize();
         self.salt = new_salt;
         self.key = new_key;
         Ok(())
@@ -209,8 +240,8 @@ impl NoiseState {
 
     fn extract_and_expand(&self, ikm: Option<&[u8]>) -> Result<([u8; 32], [u8; 32])> {
         let hk = Hkdf::<Sha256>::new(Some(&self.salt), ikm.unwrap_or(&[]));
-        let mut okm = [0u8; 64];
-        hk.expand(&[], &mut okm)
+        let mut okm = Zeroizing::new([0u8; 64]);
+        hk.expand(&[], okm.as_mut())
             .map_err(|_| NoiseError::HkdfExpandFailed)?;
 
         let mut write = [0u8; 32];
@@ -224,9 +255,11 @@ impl NoiseState {
 
     /// Extracts the final write and read keys from the Noise state.
     pub fn split(self) -> Result<NoiseKeys> {
-        let (write_bytes, read_bytes) = self.extract_and_expand(None)?;
+        let (mut write_bytes, mut read_bytes) = self.extract_and_expand(None)?;
         let write = NoiseCipher::new(&write_bytes)?;
         let read = NoiseCipher::new(&read_bytes)?;
+        write_bytes.zeroize();
+        read_bytes.zeroize();
 
         Ok(NoiseKeys { write, read })
     }
@@ -401,5 +434,19 @@ mod tests {
 
         let result = noise.encrypt(b"test");
         assert!(matches!(result, Err(NoiseError::CounterExhausted)));
+    }
+
+    #[test]
+    fn test_noise_state_zeroize() {
+        let prologue = b"test";
+        let mut noise = NoiseState::new(b"Noise_XX_25519_AESGCM_SHA256\0\0\0\0", prologue)
+            .expect("initialization should succeed");
+        noise.mix_key(b"test-secret-key-material-32bytes").unwrap();
+        assert_ne!(noise.salt, [0u8; 32]);
+        assert_ne!(noise.key, [0u8; 32]);
+
+        noise.zeroize();
+        assert_eq!(noise.salt, [0u8; 32]);
+        assert_eq!(noise.key, [0u8; 32]);
     }
 }

@@ -21,9 +21,25 @@
 //! carries the new content — same shape as the legacy edit path, so callers
 //! that already handle `protocolMessage.editedMessage` can reuse their code.
 
-use anyhow::{Result, anyhow};
-
 use crate::secret_enc_addon::{AddonContext, ModificationType, decrypt_addon, encrypt_addon};
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MessageEditCryptoError {
+    #[error("Invalid secret-encrypted IV length: expected 12, got {0}")]
+    InvalidIvSize(usize),
+    #[error("{0}")]
+    Addon(#[from] crate::secret_enc_addon::AddonError),
+    #[error("Failed to decode inner secret-encrypted Message: {0}")]
+    Decode(#[source] waproto::protobuf::DecodeError),
+    #[error("secret-encrypted decrypt failed: primary={primary}; fallback={fallback}")]
+    Fallback {
+        primary: Box<MessageEditCryptoError>,
+        fallback: Box<MessageEditCryptoError>,
+    },
+}
+
+type Result<T> = std::result::Result<T, MessageEditCryptoError>;
 
 const IV_SIZE: usize = 12;
 
@@ -61,12 +77,11 @@ impl<'a> MessageEditContext<'a> {
 /// carries the new content; it gets serialised and encrypted in one shot.
 pub fn encrypt_message_edit(
     inner_message: &waproto::whatsapp::Message,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     ctx: &MessageEditContext<'_>,
 ) -> Result<(Vec<u8>, [u8; IV_SIZE])> {
-    let mut plaintext = Vec::new();
-    waproto::codec::message_encode_into(inner_message, &mut plaintext);
-    encrypt_addon(&plaintext, message_secret, &ctx.as_addon_ctx())
+    let plaintext = waproto::codec::message_to_vec(inner_message);
+    encrypt_addon(&plaintext, message_secret, &ctx.as_addon_ctx()).map_err(Into::into)
 }
 
 /// Decrypt any `secret_encrypted_message` envelope to its inner `Message`.
@@ -82,15 +97,12 @@ pub fn encrypt_message_edit(
 pub fn decrypt_secret_encrypted(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     modification_type: ModificationType,
     ctx: &MessageEditContext<'_>,
 ) -> Result<waproto::whatsapp::Message> {
     if iv.len() != IV_SIZE {
-        return Err(anyhow!(
-            "Invalid secret-encrypted IV length: expected {IV_SIZE}, got {}",
-            iv.len()
-        ));
+        return Err(MessageEditCryptoError::InvalidIvSize(iv.len()));
     }
     let addon = AddonContext {
         stanza_id: ctx.original_msg_id,
@@ -99,8 +111,7 @@ pub fn decrypt_secret_encrypted(
         modification_type,
     };
     let plaintext = decrypt_addon(enc_payload, iv, message_secret, &addon)?;
-    waproto::codec::message_decode(&plaintext[..])
-        .map_err(|e| anyhow!("Failed to decode inner secret-encrypted Message: {e}"))
+    waproto::codec::message_decode(&plaintext[..]).map_err(MessageEditCryptoError::Decode)
 }
 
 /// Decrypt a `secret_encrypted_message` MESSAGE_EDIT envelope.
@@ -113,7 +124,7 @@ pub fn decrypt_secret_encrypted(
 pub fn decrypt_message_edit(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     ctx: &MessageEditContext<'_>,
 ) -> Result<waproto::whatsapp::Message> {
     decrypt_secret_encrypted(
@@ -134,7 +145,7 @@ pub fn decrypt_message_edit(
 pub fn decrypt_secret_encrypted_with_fallback(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     modification_type: ModificationType,
     primary: &MessageEditContext<'_>,
     fallback: Option<&MessageEditContext<'_>>,
@@ -142,16 +153,13 @@ pub fn decrypt_secret_encrypted_with_fallback(
     match decrypt_secret_encrypted(enc_payload, iv, message_secret, modification_type, primary) {
         Ok(m) => Ok(m),
         Err(primary_err) => match fallback {
-            Some(fb) => decrypt_secret_encrypted(
-                enc_payload,
-                iv,
-                message_secret,
-                modification_type,
-                fb,
-            )
-            .map_err(|fb_err| {
-                anyhow!("secret-encrypted decrypt failed: primary={primary_err}; fallback={fb_err}")
-            }),
+            Some(fb) => {
+                decrypt_secret_encrypted(enc_payload, iv, message_secret, modification_type, fb)
+                    .map_err(|fb_err| MessageEditCryptoError::Fallback {
+                        primary: Box::new(primary_err),
+                        fallback: Box::new(fb_err),
+                    })
+            }
             None => Err(primary_err),
         },
     }
@@ -162,7 +170,7 @@ pub fn decrypt_secret_encrypted_with_fallback(
 pub fn decrypt_message_edit_with_fallback(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     primary: &MessageEditContext<'_>,
     fallback: Option<&MessageEditContext<'_>>,
 ) -> Result<waproto::whatsapp::Message> {
@@ -177,35 +185,41 @@ pub fn decrypt_message_edit_with_fallback(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use prost::Message as _;
+    use waproto::protobuf::MessageField;
     use waproto::whatsapp as wa;
 
     fn make_inner_edit(new_text: &str) -> wa::Message {
-        wa::Message {
-            protocol_message: Some(Box::new(wa::message::ProtocolMessage {
-                key: Some(wa::MessageKey {
-                    remote_jid: Some("g@g.us".to_string()),
-                    from_me: Some(true),
-                    id: Some("AC1234567890ABCDEF".to_string()),
-                    participant: None,
-                }),
-                r#type: Some(wa::message::protocol_message::Type::MessageEdit as i32),
-                edited_message: Some(Box::new(wa::Message {
-                    conversation: Some(new_text.to_string()),
-                    ..Default::default()
-                })),
-                timestamp_ms: Some(1_700_000_000_000),
-                ..Default::default()
-            })),
-            ..Default::default()
+        {
+            let mut proto_ = wa::Message::default();
+            proto_.protocol_message = MessageField::some({
+                let mut proto_ = wa::message::ProtocolMessage::default();
+                proto_.key = MessageField::some({
+                    let mut proto = wa::MessageKey::default();
+                    proto.remote_jid = Some("g@g.us".to_string());
+                    proto.from_me = Some(true);
+                    proto.id = Some("AC1234567890ABCDEF".to_string());
+                    proto.participant = None;
+                    proto
+                });
+                proto_.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+                proto_.edited_message = MessageField::some({
+                    let mut proto = wa::Message::default();
+                    proto.conversation = Some(new_text.to_string());
+                    proto
+                });
+                proto_.timestamp_ms = Some(1_700_000_000_000);
+                proto_
+            });
+            proto_
         }
     }
 
     #[test]
     fn encrypt_decrypt_roundtrip_text() {
-        let secret = [0x07u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]);
         let ctx = MessageEditContext {
             original_msg_id: "AC1234567890ABCDEF",
             original_sender_jid: "5511999999999@s.whatsapp.net",
@@ -217,15 +231,15 @@ mod tests {
         let decoded = decrypt_message_edit(&enc, &iv, &secret, &ctx).unwrap();
         let edited = decoded
             .protocol_message
-            .as_ref()
-            .and_then(|pm| pm.edited_message.as_ref())
+            .as_option()
+            .and_then(|pm| pm.edited_message.as_option())
             .expect("inner edited message present");
         assert_eq!(edited.conversation.as_deref(), Some("edited text"));
     }
 
     #[test]
     fn encrypt_decrypt_roundtrip_with_lid_jids() {
-        let secret = [0x42u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x42u8; 32]);
         let ctx = MessageEditContext {
             original_msg_id: "AC1191FE0A25A0E319BEA72064819280",
             original_sender_jid: "260661598801930@lid",
@@ -237,8 +251,8 @@ mod tests {
         assert_eq!(
             decoded
                 .protocol_message
-                .as_ref()
-                .and_then(|pm| pm.edited_message.as_ref())
+                .as_option()
+                .and_then(|pm| pm.edited_message.as_option())
                 .and_then(|m| m.conversation.as_deref()),
             Some("B")
         );
@@ -247,7 +261,7 @@ mod tests {
     #[test]
     fn wrong_editor_jid_fails() {
         // GCM tag should fail when the editor JID feeding HKDF differs.
-        let secret = [0x07u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]);
         let ctx = MessageEditContext {
             original_msg_id: "AC1",
             original_sender_jid: "a@s.whatsapp.net",
@@ -269,8 +283,21 @@ mod tests {
             original_sender_jid: "a@s.whatsapp.net",
             editor_jid: "a@s.whatsapp.net",
         };
-        let (enc, iv) = encrypt_message_edit(&make_inner_edit("x"), &[0x07u8; 32], &ctx).unwrap();
-        assert!(decrypt_message_edit(&enc, &iv, &[0x08u8; 32], &ctx).is_err());
+        let (enc, iv) = encrypt_message_edit(
+            &make_inner_edit("x"),
+            &crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]),
+            &ctx,
+        )
+        .unwrap();
+        assert!(
+            decrypt_message_edit(
+                &enc,
+                &iv,
+                &crate::types::message_secret::MessageSecret::from_bytes([0x08u8; 32]),
+                &ctx
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -280,26 +307,49 @@ mod tests {
             original_sender_jid: "a@s.whatsapp.net",
             editor_jid: "a@s.whatsapp.net",
         };
-        let (enc, _iv) = encrypt_message_edit(&make_inner_edit("x"), &[0x07u8; 32], &ctx).unwrap();
+        let (enc, _iv) = encrypt_message_edit(
+            &make_inner_edit("x"),
+            &crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]),
+            &ctx,
+        )
+        .unwrap();
         // WA Web enforces 12-byte IV; we surface a typed error here.
-        assert!(decrypt_message_edit(&enc, &[0u8; 11], &[0x07u8; 32], &ctx).is_err());
-        assert!(decrypt_message_edit(&enc, &[0u8; 16], &[0x07u8; 32], &ctx).is_err());
+        assert!(
+            decrypt_message_edit(
+                &enc,
+                &[0u8; 11],
+                &crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]),
+                &ctx
+            )
+            .is_err()
+        );
+        assert!(
+            decrypt_message_edit(
+                &enc,
+                &[0u8; 16],
+                &crate::types::message_secret::MessageSecret::from_bytes([0x07u8; 32]),
+                &ctx
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn general_decrypt_roundtrips_non_edit_use_case() {
         use crate::secret_enc_addon::{AddonContext, ModificationType, encrypt_addon};
+        use waproto::protobuf::Message as _;
 
         // A POLL_EDIT envelope: same shape as MESSAGE_EDIT, different use-case.
-        let secret = [0x71u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x71u8; 32]);
         let ctx = MessageEditContext {
             original_msg_id: "POLLID",
             original_sender_jid: "creator@s.whatsapp.net",
             editor_jid: "editor@s.whatsapp.net",
         };
-        let inner = wa::Message {
-            conversation: Some("poll edited".to_string()),
-            ..Default::default()
+        let inner = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("poll edited".to_string());
+            proto
         };
         let (enc, iv) = encrypt_addon(
             &inner.encode_to_vec(),
@@ -322,7 +372,7 @@ mod tests {
 
     #[test]
     fn fallback_recovers_on_alternate_jid_form() {
-        let secret = [0x09u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x09u8; 32]);
         // Encrypted under PN form...
         let pn_ctx = MessageEditContext {
             original_msg_id: "ID",
@@ -343,8 +393,8 @@ mod tests {
             .expect("fallback should rescue");
         assert_eq!(
             m.protocol_message
-                .as_ref()
-                .and_then(|pm| pm.edited_message.as_ref())
+                .as_option()
+                .and_then(|pm| pm.edited_message.as_option())
                 .and_then(|m| m.conversation.as_deref()),
             Some("hello")
         );
@@ -352,7 +402,7 @@ mod tests {
 
     #[test]
     fn fallback_returns_combined_error_when_both_fail() {
-        let secret = [0x09u8; 32];
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x09u8; 32]);
         let pn_ctx = MessageEditContext {
             original_msg_id: "ID",
             original_sender_jid: "5511999@s.whatsapp.net",

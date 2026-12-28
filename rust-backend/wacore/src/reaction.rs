@@ -7,14 +7,22 @@
 //! `sender_timestamp_ms` (the target key travels in the outer envelope), and
 //! the HKDF use-case is `"Enc Reaction"` with empty AAD.
 
-use anyhow::{Result, ensure};
-use prost::Message;
 use waproto::whatsapp::message::ReactionMessage;
 
 use crate::secret_enc_addon::{AddonContext, ModificationType, decrypt_addon, encrypt_addon};
 
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum ReactionError {
+    #[error("{0}")]
+    Addon(#[from] crate::secret_enc_addon::AddonError),
+    #[error("{0}")]
+    Decode(#[from] waproto::protobuf::DecodeError),
+}
+
+debug_as_display!(ReactionError);
+
 const GCM_IV_SIZE: usize = 12;
-const MESSAGE_SECRET_SIZE: usize = 32;
 
 fn reaction_addon_ctx<'a>(
     parent_msg_id: &'a str,
@@ -36,28 +44,25 @@ fn reaction_addon_ctx<'a>(
 pub fn encrypt_reaction_with_secret(
     text: &str,
     sender_timestamp_ms: i64,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     parent_msg_id: &str,
     parent_sender_jid: &str,
     reactor_jid: &str,
-) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE])> {
-    ensure!(
-        message_secret.len() == MESSAGE_SECRET_SIZE,
-        "message_secret must be {MESSAGE_SECRET_SIZE} bytes, got {}",
-        message_secret.len()
-    );
+) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), ReactionError> {
     // WA Web encodes only { text, senderTimestampMs }; the key is envelope-side.
-    let inner = ReactionMessage {
-        text: Some(text.to_string()),
-        sender_timestamp_ms: Some(sender_timestamp_ms),
-        ..Default::default()
+    let inner = {
+        let mut proto = ReactionMessage::default();
+        proto.text = Some(text.to_string());
+        proto.sender_timestamp_ms = Some(sender_timestamp_ms);
+        proto
     };
-    let plaintext = inner.encode_to_vec();
+    let plaintext = waproto::codec::reaction_message_to_vec(&inner);
     encrypt_addon(
         &plaintext,
         message_secret,
         &reaction_addon_ctx(parent_msg_id, parent_sender_jid, reactor_jid),
     )
+    .map_err(Into::into)
 }
 
 /// Decrypt an `enc_reaction_message` payload given the parent's `messageSecret`.
@@ -67,30 +72,26 @@ pub fn encrypt_reaction_with_secret(
 pub fn decrypt_reaction_with_secret(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     parent_msg_id: &str,
     parent_sender_jid: &str,
     reactor_jid: &str,
-) -> Result<ReactionMessage> {
-    ensure!(
-        message_secret.len() == MESSAGE_SECRET_SIZE,
-        "message_secret must be {MESSAGE_SECRET_SIZE} bytes, got {}",
-        message_secret.len()
-    );
+) -> Result<ReactionMessage, ReactionError> {
     let plaintext = decrypt_addon(
         enc_payload,
         iv,
         message_secret,
         &reaction_addon_ctx(parent_msg_id, parent_sender_jid, reactor_jid),
     )?;
-    Ok(ReactionMessage::decode(&plaintext[..])?)
+    Ok(waproto::codec::reaction_message_decode(&plaintext)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SECRET: [u8; 32] = [0x42; 32];
+    const SECRET: crate::types::message_secret::MessageSecret =
+        crate::types::message_secret::MessageSecret::from_bytes([0x42; 32]);
     const PARENT_ID: &str = "3EB0PARENT";
     const AUTHOR: &str = "111111111111111@lid";
     const REACTOR: &str = "222222222222222@lid";
@@ -110,7 +111,7 @@ mod tests {
             decrypt_reaction_with_secret(&enc, &iv, &SECRET, PARENT_ID, AUTHOR, REACTOR).unwrap();
         assert_eq!(out.text.as_deref(), Some("\u{1F525}"));
         assert_eq!(out.sender_timestamp_ms, Some(1_700_000_000_123));
-        assert!(out.key.is_none(), "key must not travel in the plaintext");
+        assert!(out.key.is_unset(), "key must not travel in the plaintext");
         assert!(out.grouping_key.is_none());
     }
 
@@ -132,19 +133,6 @@ mod tests {
         assert!(
             decrypt_reaction_with_secret(&enc, &iv, &SECRET, PARENT_ID, AUTHOR, "333333@lid")
                 .is_err()
-        );
-    }
-
-    #[test]
-    fn invalid_secret_size_rejected() {
-        assert!(
-            encrypt_reaction_with_secret("x", 1, &[0u8; 16], PARENT_ID, AUTHOR, REACTOR).is_err()
-        );
-        assert!(
-            decrypt_reaction_with_secret(
-                &[0u8; 32], &[0u8; 12], &[0u8; 16], PARENT_ID, AUTHOR, REACTOR
-            )
-            .is_err()
         );
     }
 }

@@ -16,6 +16,19 @@ fn main() {
     divan::main();
 }
 
+#[divan::bench]
+fn bench_sync_action_decode_isolated(bencher: divan::Bencher) {
+    let index =
+        b"[\"star\",\"5511000000000@s.whatsapp.net\",\"3EB0123456789ABCDEF01234\",\"1\",\"0\"]";
+    let mut wire = vec![0x0a, index.len() as u8];
+    wire.extend_from_slice(index);
+    wire.extend_from_slice(&[
+        0x12, 0x0a, 0x08, 0x80, 0xe2, 0xcf, 0xaa, 0x06, 0x12, 0x02, 0x08, 0x01, 0x1a, 0x00, 0x20,
+        0x01,
+    ]);
+    bencher.bench(|| black_box(waproto::codec::sync_action_data_decode(black_box(&wire)).unwrap()));
+}
+
 /// 812 MACs = one prekey-upload-sized batch; also the order of magnitude of a
 /// large app-state patch apply.
 #[divan::bench]
@@ -62,12 +75,16 @@ fn setup_patch(n: usize) -> PatchFixture {
     let mut mutations = Vec::with_capacity(n);
     for i in 0..n {
         let index = format!("[\"star\",\"5511{i:09}@s.whatsapp.net\"]");
-        let value = wa::SyncActionValue {
-            timestamp: Some(1_700_000_000 + i as i64),
-            star_action: Some(wa::sync_action_value::StarAction {
-                starred: Some(i % 2 == 0),
-            }),
-            ..Default::default()
+        let value = {
+            let mut proto = wa::SyncActionValue::default();
+            proto.timestamp = Some(1_700_000_000 + i as i64);
+            proto.star_action = {
+                let mut proto = wa::sync_action_value::StarAction::default();
+                proto.starred = Some(i % 2 == 0);
+                proto
+            }
+            .into();
+            proto
         };
         let iv = [i as u8; 16];
         let (mutation, _value_mac) = encode_record(
@@ -81,8 +98,8 @@ fn setup_patch(n: usize) -> PatchFixture {
         );
         // Half the indices have a stored previous value the prev-lookup hits.
         if i % 2 == 0
-            && let Some(rec) = &mutation.record
-            && let Some(idx) = rec.index.as_ref().and_then(|x| x.blob.clone())
+            && let Some(rec) = mutation.record.as_option()
+            && let Some(idx) = rec.index.as_option().and_then(|x| x.blob.clone())
         {
             prev_macs.insert(idx, vec![0x55u8; 32]);
         }
@@ -95,22 +112,31 @@ fn setup_patch(n: usize) -> PatchFixture {
     probe.version = 1;
     let (_, res) = probe.update_hash(&mutations, |idx, _| Ok(prev_macs.get(idx).cloned()));
     res.unwrap();
-    let snapshot_mac = probe.generate_snapshot_mac("regular", &keys.snapshot_mac);
+    let snapshot_mac = probe.generate_snapshot_mac("regular", keys.snapshot_mac.as_bytes());
     state.version = 0;
 
-    let mut patch = wa::SyncdPatch {
-        version: Some(wa::SyncdVersion { version: Some(1) }),
-        mutations,
-        key_id: Some(wa::KeyId {
-            id: Some(key_id.clone()),
-        }),
-        snapshot_mac: Some(snapshot_mac),
-        ..Default::default()
+    let mut patch = {
+        let mut proto = wa::SyncdPatch::default();
+        proto.version = {
+            let mut proto = wa::SyncdVersion::default();
+            proto.version = Some(1);
+            proto
+        }
+        .into();
+        proto.mutations = mutations;
+        proto.key_id = {
+            let mut proto = wa::KeyId::default();
+            proto.id = Some(key_id.clone());
+            proto
+        }
+        .into();
+        proto.snapshot_mac = Some(snapshot_mac);
+        proto
     };
     patch.patch_mac = Some(wacore_appstate::hash::generate_patch_mac(
         &patch,
         "regular",
-        &keys.patch_mac,
+        keys.patch_mac.as_bytes(),
         1,
     ));
 
@@ -134,7 +160,7 @@ fn bench_process_patch_50_validated(bencher: divan::Bencher) {
                     &mut state,
                     |_| Ok(Arc::clone(&keys)),
                     |idx| Ok(fixture.prev_macs.get(idx).cloned()),
-                    true,
+                    wacore_appstate::MacValidation::Enabled,
                     "regular",
                 )
                 .unwrap(),
@@ -163,26 +189,33 @@ fn setup_record(
         "star" => (
             "[\"star\",\"5511000000000@s.whatsapp.net\",\"3EB0123456789ABCDEF01234\",\"1\",\"0\"]"
                 .to_string(),
-            wa::SyncActionValue {
-                timestamp: Some(1_700_000_000),
-                star_action: Some(wa::sync_action_value::StarAction {
-                    starred: Some(true),
-                }),
-                ..Default::default()
+            {
+                let mut proto = wa::SyncActionValue::default();
+                proto.timestamp = Some(1_700_000_000);
+                proto.star_action = {
+                    let mut proto = wa::sync_action_value::StarAction::default();
+                    proto.starred = Some(true);
+                    proto
+                }
+                .into();
+                proto
             },
         ),
         // A contact mutation: longer index plus a name-carrying value, the
         // larger-payload end of the AES/HMAC cost.
         "contact" => (
             "[\"contact\",\"5511999998888@s.whatsapp.net\"]".to_string(),
-            wa::SyncActionValue {
-                timestamp: Some(1_700_000_000),
-                contact_action: Some(wa::sync_action_value::ContactAction {
-                    full_name: Some("Benchmark Contact Full Name".to_string()),
-                    first_name: Some("Benchmark".to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
+            {
+                let mut proto = wa::SyncActionValue::default();
+                proto.timestamp = Some(1_700_000_000);
+                proto.contact_action = {
+                    let mut proto = wa::sync_action_value::ContactAction::default();
+                    proto.full_name = Some("Benchmark Contact Full Name".to_string());
+                    proto.first_name = Some("Benchmark".to_string());
+                    proto
+                }
+                .into();
+                proto
             },
         ),
         other => unreachable!("unknown shape {other}"),
@@ -211,9 +244,88 @@ fn bench_decode_record(bencher: divan::Bencher, shape: &str) {
                     black_box(record),
                     black_box(keys),
                     black_box(key_id),
-                    true,
+                    wacore_appstate::MacValidation::Enabled,
                 )
                 .unwrap(),
             )
+        });
+}
+
+/// Folding a snapshot's records into the ltHash: runs once per snapshot, over
+/// every record the account holds in the collection. The `dups` arm is the
+/// shape that made a collection unsyncable (a repeated index must contribute
+/// only its last value MAC); the `unique` arm is what every healthy account
+/// pays and is the one that must not regress.
+#[divan::bench(args = [(10, false), (200, false), (5000, false), (200, true), (5000, true)])]
+fn bench_update_hash_from_records(bencher: divan::Bencher, shape: (usize, bool)) {
+    let (n, with_dups) = shape;
+    bencher
+        .with_inputs(|| {
+            (0..n)
+                .map(|i| {
+                    // With dups, every index is shared by two records.
+                    let idx = if with_dups { i / 2 } else { i } as u32;
+                    let mut index_mac = [0u8; 32];
+                    index_mac[..4].copy_from_slice(&idx.to_le_bytes());
+                    let mut blob = vec![0u8; 16];
+                    blob.extend_from_slice(&[(i % 251) as u8; 32]);
+                    {
+                        let mut proto = wa::SyncdRecord::default();
+                        proto.index = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdIndex::default();
+                            proto.blob = Some(index_mac.to_vec());
+                            proto
+                        });
+                        proto.value = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdValue::default();
+                            proto.blob = Some(blob);
+                            proto
+                        });
+                        proto
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .bench_refs(|records| {
+            let mut state = HashState::default();
+            state.update_hash_from_records(black_box(records));
+            black_box(state.hash)
+        });
+}
+
+#[divan::bench(args = [32, 200, 1000, 5000])]
+fn bench_verified_snapshot(bencher: divan::Bencher, n: usize) {
+    bencher
+        .with_inputs(|| {
+            let patch = setup_patch(n);
+            let mut snapshot = wa::SyncdSnapshot::default();
+            snapshot.version = patch.patch.version;
+            snapshot.key_id = patch.patch.key_id;
+            snapshot.records = patch
+                .patch
+                .mutations
+                .into_iter()
+                .map(|m| m.record.into_option().expect("fixture record"))
+                .collect();
+            let mut hash = HashState {
+                version: 1,
+                ..Default::default()
+            };
+            hash.update_hash_from_records(&snapshot.records);
+            snapshot.mac =
+                Some(hash.generate_snapshot_mac("regular", patch.keys.snapshot_mac.as_bytes()));
+            (snapshot, patch.keys)
+        })
+        .bench_local_refs(|(snapshot, keys)| {
+            let mut state = HashState::default();
+            let result = wacore_appstate::process_snapshot(
+                snapshot,
+                &mut state,
+                |_| Ok(Arc::clone(keys)),
+                wacore_appstate::MacValidation::Enabled,
+                "regular",
+            )
+            .expect("verify and decrypt snapshot");
+            black_box(result);
         });
 }

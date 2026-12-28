@@ -1,16 +1,15 @@
 //! Event response encryption.
 //!
-//! Thin wrapper over [`secret_enc_addon`] specialised for the
+//! Thin wrapper over [`secret_enc_addon`](crate::secret_enc_addon) specialised for the
 //! `EventResponseMessage` proto and the `"Event Response"` use-case.
 
-use anyhow::{Result, ensure};
-use prost::Message;
 use waproto::whatsapp::message::EventResponseMessage;
 
-use crate::secret_enc_addon::{AddonContext, ModificationType, decrypt_addon, encrypt_addon};
+use crate::secret_enc_addon::{
+    AddonContext, AddonError, ModificationType, decrypt_addon, encrypt_addon,
+};
 
 const GCM_IV_SIZE: usize = 12;
-const MESSAGE_SECRET_SIZE: usize = 32;
 
 fn event_response_addon_ctx<'a>(
     stanza_id: &'a str,
@@ -29,17 +28,12 @@ fn event_response_addon_ctx<'a>(
 /// Returns `(payload_with_tag, iv)`.
 pub fn encrypt_event_response_with_secret(
     response: &EventResponseMessage,
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     event_creator_jid: &str,
     responder_jid: &str,
-) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE])> {
-    ensure!(
-        message_secret.len() == MESSAGE_SECRET_SIZE,
-        "message_secret must be {MESSAGE_SECRET_SIZE} bytes, got {}",
-        message_secret.len()
-    );
-    let plaintext = response.encode_to_vec();
+) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), AddonError> {
+    let plaintext = waproto::codec::event_response_message_to_vec(response);
     encrypt_addon(
         &plaintext,
         message_secret,
@@ -54,24 +48,41 @@ pub fn encrypt_event_response_with_secret(
 pub fn decrypt_event_response_with_secret(
     enc_payload: &[u8],
     iv: &[u8],
-    message_secret: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
     stanza_id: &str,
     event_creator_jid: &str,
     responder_jid: &str,
-) -> Result<EventResponseMessage> {
+) -> Result<EventResponseMessage, AddonError> {
+    let plaintext = decrypt_event_response_payload_with_secret(
+        enc_payload,
+        iv,
+        message_secret,
+        stanza_id,
+        event_creator_jid,
+        responder_jid,
+    )?;
+    waproto::codec::event_response_message_decode(&plaintext).map_err(AddonError::ProtobufDecode)
+}
+
+/// Decrypt an event response and return its encoded protobuf payload.
+///
+/// This keeps authentication and key derivation centralized while allowing a
+/// caller to use its own protobuf decoder.
+pub fn decrypt_event_response_payload_with_secret(
+    enc_payload: &[u8],
+    iv: &[u8],
+    message_secret: &crate::types::message_secret::MessageSecret,
+    stanza_id: &str,
+    event_creator_jid: &str,
+    responder_jid: &str,
+) -> Result<Vec<u8>, AddonError> {
     // The IV length is validated downstream by decrypt_addon (try_into [u8; 12]).
-    ensure!(
-        message_secret.len() == MESSAGE_SECRET_SIZE,
-        "message_secret must be {MESSAGE_SECRET_SIZE} bytes, got {}",
-        message_secret.len()
-    );
-    let plaintext = decrypt_addon(
+    decrypt_addon(
         enc_payload,
         iv,
         message_secret,
         &event_response_addon_ctx(stanza_id, event_creator_jid, responder_jid),
-    )?;
-    Ok(EventResponseMessage::decode(&plaintext[..])?)
+    )
 }
 
 #[cfg(test)]
@@ -81,11 +92,13 @@ mod tests {
 
     #[test]
     fn event_response_roundtrip() {
-        let secret = [0x55u8; 32];
-        let resp = EventResponseMessage {
-            response: Some(EventResponseType::Going as i32),
-            timestamp_ms: Some(1_700_000_000_000),
-            extra_guest_count: Some(2),
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x55u8; 32]);
+        let resp = {
+            let mut proto = EventResponseMessage::default();
+            proto.response = Some(EventResponseType::Going);
+            proto.timestamp_ms = Some(1_700_000_000_000);
+            proto.extra_guest_count = Some(2);
+            proto
         };
         let (enc, iv) = encrypt_event_response_with_secret(
             &resp,
@@ -104,19 +117,35 @@ mod tests {
             "5511888888888@s.whatsapp.net",
         )
         .unwrap();
-        assert_eq!(out.response, Some(EventResponseType::Going as i32));
+        assert_eq!(out.response, Some(EventResponseType::Going));
         assert_eq!(out.extra_guest_count, Some(2));
+
+        let plaintext = decrypt_event_response_payload_with_secret(
+            &enc,
+            &iv,
+            &secret,
+            "EVTID",
+            "5511777777777@s.whatsapp.net",
+            "5511888888888@s.whatsapp.net",
+        )
+        .unwrap();
+        assert_eq!(
+            plaintext,
+            waproto::codec::event_response_message_to_vec(&resp)
+        );
     }
 
     #[test]
     fn event_response_wrong_responder_fails() {
         // A different responder JID derives a different key + AAD, so decryption
         // must fail rather than silently mis-decrypt.
-        let secret = [0x55u8; 32];
-        let resp = EventResponseMessage {
-            response: Some(EventResponseType::Maybe as i32),
-            timestamp_ms: None,
-            extra_guest_count: None,
+        let secret = crate::types::message_secret::MessageSecret::from_bytes([0x55u8; 32]);
+        let resp = {
+            let mut proto = EventResponseMessage::default();
+            proto.response = Some(EventResponseType::Maybe);
+            proto.timestamp_ms = None;
+            proto.extra_guest_count = None;
+            proto
         };
         let (enc, iv) = encrypt_event_response_with_secret(
             &resp,

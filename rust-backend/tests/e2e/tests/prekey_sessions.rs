@@ -41,7 +41,7 @@ async fn test_prekey_collision_regression() -> anyhow::Result<()> {
     let mut recipient = TestClient::connect("e2e_pkcol_recv").await?;
     let recipient_jid = recipient
         .client
-        .get_pn()
+        .pn()
         .expect("Recipient should have a JID")
         .to_non_ad();
     info!("Recipient JID: {recipient_jid}");
@@ -53,20 +53,16 @@ async fn test_prekey_collision_regression() -> anyhow::Result<()> {
         let text = format!("online-{i}");
         sender
             .client
-            .send_message(
-                recipient_jid.clone(),
-                wa::Message {
-                    conversation: Some(text.clone()),
-                    ..Default::default()
-                },
-            )
+            .send_message(recipient_jid.clone(), {
+                let mut proto_contract_fixture = wa::Message::default();
+                proto_contract_fixture.conversation = Some(text.clone());
+                proto_contract_fixture
+            })
             .await?;
         recipient
             .wait_for_event(30, |e| {
-                matches!(
-                    e,
-                    Event::Message(msg, _) if msg.conversation.as_deref() == Some(text.as_str())
-                )
+                e.messages()
+                    .any(|m| m.message.conversation.as_deref() == Some(text.as_str()))
             })
             .await?;
         sender.disconnect().await;
@@ -105,10 +101,10 @@ async fn test_prekey_collision_regression() -> anyhow::Result<()> {
     }
     info!("All {OFFLINE_SENDERS} offline senders ready");
 
-    // --- Phase 5: Disconnect recipient via reconnect ---
+    // --- Phase 5: Take the recipient offline for exactly the sends below ---
     while recipient.event_rx.try_recv().is_ok() {}
-    info!("Disconnecting recipient (auto-reconnect in ~4s)...");
-    recipient.client.reconnect().await;
+    info!("Taking recipient offline...");
+    recipient.go_offline().await?;
 
     // --- Phase 6: Offline senders fire in parallel (drains server below MIN) ---
     let mut send_handles = Vec::with_capacity(OFFLINE_SENDERS);
@@ -118,13 +114,11 @@ async fn test_prekey_collision_regression() -> anyhow::Result<()> {
         let text = format!("offline-{i}");
         send_handles.push(tokio::spawn(async move {
             client
-                .send_message(
-                    jid,
-                    wa::Message {
-                        conversation: Some(text),
-                        ..Default::default()
-                    },
-                )
+                .send_message(jid, {
+                    let mut proto_contract_fixture = wa::Message::default();
+                    proto_contract_fixture.conversation = Some(text);
+                    proto_contract_fixture
+                })
                 .await
         }));
     }
@@ -143,6 +137,7 @@ async fn test_prekey_collision_regression() -> anyhow::Result<()> {
     }
 
     // --- Phase 7: Wait for reconnect + upload_pre_keys to complete ---
+    recipient.come_back_online();
     // Wait for Connected event (fires after upload_pre_keys + app state sync).
     // Consume and discard any message events that arrive before Connected.
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);

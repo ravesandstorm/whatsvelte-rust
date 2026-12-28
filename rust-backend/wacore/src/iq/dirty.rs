@@ -1,7 +1,7 @@
 use crate::WireEnum;
 use crate::iq::spec::IqSpec;
+use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
-use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Server};
 use wacore_binary::{Node, NodeContent, NodeRef};
 
@@ -22,6 +22,7 @@ pub enum DirtyType {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DirtyBitParseError {
     #[error("invalid timestamp '{value}': {source}")]
     InvalidTimestamp {
@@ -30,9 +31,12 @@ pub enum DirtyBitParseError {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "clean")]
 pub struct DirtyBit {
+    #[attr(name = "type", string_enum)]
     pub dirty_type: DirtyType,
+    #[attr(name = "timestamp", u64, optional)]
     pub timestamp: Option<u64>,
 }
 
@@ -94,18 +98,14 @@ impl CleanDirtyBitsSpec {
 
 impl IqSpec for CleanDirtyBitsSpec {
     type Response = ();
+    type Error = std::convert::Infallible;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         let children: Vec<Node> = self
             .bits
             .iter()
-            .map(|bit| {
-                let mut builder = NodeBuilder::new("clean").attr("type", bit.dirty_type.as_str());
-                if let Some(ts) = bit.timestamp {
-                    builder = builder.attr("timestamp", ts);
-                }
-                builder.build()
-            })
+            .cloned()
+            .map(ProtocolNode::into_node)
             .collect();
 
         InfoQuery::set(
@@ -115,7 +115,7 @@ impl IqSpec for CleanDirtyBitsSpec {
         )
     }
 
-    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         // Clean dirty bits just needs a successful response
         Ok(())
     }
@@ -124,6 +124,7 @@ impl IqSpec for CleanDirtyBitsSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wacore_binary::builder::NodeBuilder;
 
     #[test]
     fn test_clean_dirty_bits_spec_single() {

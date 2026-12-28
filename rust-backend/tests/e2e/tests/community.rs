@@ -1,7 +1,10 @@
 use e2e_tests::TestClient;
 use log::info;
-use whatsapp_rust::GroupType;
-use whatsapp_rust::features::{CreateCommunityOptions, GroupCreateOptions, group_type};
+use whatsapp_rust::GroupHierarchy;
+use whatsapp_rust::features::{
+    CreateCommunityOptions, CreateSubgroupOptions, GroupCreateOptions, LinkSubgroupOptions,
+    SubgroupVisibility,
+};
 
 #[tokio::test]
 async fn test_community_create() -> anyhow::Result<()> {
@@ -12,7 +15,7 @@ async fn test_community_create() -> anyhow::Result<()> {
     let result = client
         .client
         .community()
-        .create(CreateCommunityOptions::new("Test Community"))
+        .create(CreateCommunityOptions::new("Test Community")?)
         .await?;
 
     assert!(
@@ -30,16 +33,16 @@ async fn test_community_create() -> anyhow::Result<()> {
         result.metadata.is_parent_group,
         "create result should classify as a parent group"
     );
-    assert_eq!(group_type(&result.metadata), GroupType::Community);
+    assert_eq!(result.metadata.hierarchy(), GroupHierarchy::Community);
 
-    // Cross-check against a fresh `get_metadata` query.
+    // Cross-check against a fresh `fetch_metadata` query.
     let metadata = client
         .client
         .groups()
-        .get_metadata(&result.metadata.id)
+        .fetch_metadata(&result.metadata.id)
         .await?;
     assert!(metadata.is_parent_group, "should be a parent group");
-    assert_eq!(group_type(&metadata), GroupType::Community);
+    assert_eq!(metadata.hierarchy(), GroupHierarchy::Community);
 
     client.disconnect().await;
     Ok(())
@@ -54,13 +57,7 @@ async fn test_community_create_with_general_chat() -> anyhow::Result<()> {
     let result = client
         .client
         .community()
-        .create(CreateCommunityOptions {
-            name: "Community With General".to_string(),
-            description: None,
-            closed: false,
-            allow_non_admin_sub_group_creation: false,
-            create_general_chat: true,
-        })
+        .create(CreateCommunityOptions::new("Community With General")?)
         .await?;
 
     info!("Created community: {}", result.metadata.id);
@@ -83,26 +80,30 @@ async fn test_community_create_with_general_chat() -> anyhow::Result<()> {
             .iter()
             .map(|s| format!(
                 "{} (default={}, general={})",
-                s.id, s.is_default_sub_group, s.is_general_chat
+                s.id,
+                s.is_default_sub_group(),
+                s.is_general_chat()
             ))
             .collect::<Vec<_>>()
     );
 
     // Verify default subgroup exists
     assert!(
-        subgroups.iter().any(|s| s.is_default_sub_group),
+        subgroups.iter().any(|s| s.is_default_sub_group()),
         "should have a default announcement subgroup"
     );
 
     // Verify general chat subgroup was created (create_general_chat: true)
     assert!(
-        subgroups.iter().any(|s| s.is_general_chat),
+        subgroups.iter().any(|s| s.is_general_chat()),
         "should have a general chat subgroup when create_general_chat is true, got: {:?}",
         subgroups
             .iter()
             .map(|s| format!(
                 "{} (default={}, general={})",
-                s.id, s.is_default_sub_group, s.is_general_chat
+                s.id,
+                s.is_default_sub_group(),
+                s.is_general_chat()
             ))
             .collect::<Vec<_>>()
     );
@@ -120,7 +121,7 @@ async fn test_community_get_subgroups() -> anyhow::Result<()> {
     let result = client
         .client
         .community()
-        .create(CreateCommunityOptions::new("Subgroups Test"))
+        .create(CreateCommunityOptions::new("Subgroups Test")?)
         .await?;
 
     let subgroups = client
@@ -131,7 +132,7 @@ async fn test_community_get_subgroups() -> anyhow::Result<()> {
 
     // A newly created community should have an auto-created default subgroup
     assert!(
-        subgroups.iter().any(|s| s.is_default_sub_group),
+        subgroups.iter().any(|s| s.is_default_sub_group()),
         "should contain the default announcement subgroup"
     );
 
@@ -139,6 +140,98 @@ async fn test_community_get_subgroups() -> anyhow::Result<()> {
         "Community {} has {} subgroup(s)",
         result.metadata.id,
         subgroups.len()
+    );
+
+    client.disconnect().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_community_hidden_subgroups_at_create_and_link() -> anyhow::Result<()> {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let client = TestClient::connect("e2e_community_hidden_subgroups").await?;
+    let community = client
+        .client
+        .community()
+        .create(CreateCommunityOptions::new("Hidden Subgroups Test")?)
+        .await?;
+
+    let hidden_options = CreateSubgroupOptions::new(
+        "Hidden Created Subgroup",
+        &[],
+        community.metadata.id.clone(),
+    )
+    .with_visibility(SubgroupVisibility::Hidden);
+    let hidden = client
+        .client
+        .community()
+        .create_subgroup_with_options(hidden_options)
+        .await?;
+    assert!(hidden.metadata.is_hidden_group);
+
+    let fetched = client
+        .client
+        .groups()
+        .fetch_metadata(&hidden.metadata.id)
+        .await?;
+    assert!(fetched.is_hidden_group);
+    let queried = client
+        .client
+        .community()
+        .query_linked_group(&community.metadata.id, &hidden.metadata.id)
+        .await?;
+    assert!(queried.is_hidden_group);
+
+    let visible_group = client
+        .client
+        .groups()
+        .create_group(GroupCreateOptions::new("Visible Linked Subgroup"))
+        .await?;
+    let hidden_group = client
+        .client
+        .groups()
+        .create_group(GroupCreateOptions::new("Hidden Linked Subgroup"))
+        .await?;
+    let linked = client
+        .client
+        .community()
+        .link_subgroups_with_options(
+            &community.metadata.id,
+            &[
+                LinkSubgroupOptions::new(
+                    visible_group.metadata.id.clone(),
+                    SubgroupVisibility::Visible,
+                ),
+                LinkSubgroupOptions::new(
+                    hidden_group.metadata.id.clone(),
+                    SubgroupVisibility::Hidden,
+                ),
+            ],
+        )
+        .await?;
+    assert!(linked.failed_groups.is_empty());
+
+    let linked_hidden = client
+        .client
+        .groups()
+        .fetch_metadata(&hidden_group.metadata.id)
+        .await?;
+    assert!(linked_hidden.is_hidden_group);
+    let subgroups = client
+        .client
+        .community()
+        .get_subgroups(&community.metadata.id)
+        .await?;
+    assert!(
+        subgroups
+            .iter()
+            .any(|subgroup| subgroup.id == hidden.metadata.id && subgroup.is_hidden_group())
+    );
+    assert!(
+        subgroups
+            .iter()
+            .any(|subgroup| subgroup.id == hidden_group.metadata.id && subgroup.is_hidden_group())
     );
 
     client.disconnect().await;
@@ -155,7 +248,7 @@ async fn test_community_link_subgroup() -> anyhow::Result<()> {
     let community = client
         .client
         .community()
-        .create(CreateCommunityOptions::new("Link Test Community"))
+        .create(CreateCommunityOptions::new("Link Test Community")?)
         .await?;
 
     info!("Created community: {}", community.metadata.id);
@@ -217,7 +310,7 @@ async fn test_community_unlink_subgroup() -> anyhow::Result<()> {
     let community = client
         .client
         .community()
-        .create(CreateCommunityOptions::new("Unlink Test"))
+        .create(CreateCommunityOptions::new("Unlink Test")?)
         .await?;
 
     let group = client
@@ -287,7 +380,7 @@ async fn test_community_deactivate() -> anyhow::Result<()> {
     let community = client
         .client
         .community()
-        .create(CreateCommunityOptions::new("Deactivate Test"))
+        .create(CreateCommunityOptions::new("Deactivate Test")?)
         .await?;
 
     info!("Created community: {}", community.metadata.id);
@@ -305,7 +398,7 @@ async fn test_community_deactivate() -> anyhow::Result<()> {
     let metadata_result = client
         .client
         .groups()
-        .get_metadata(&community.metadata.id)
+        .fetch_metadata(&community.metadata.id)
         .await;
     match metadata_result {
         Ok(metadata) => {
@@ -334,7 +427,7 @@ async fn test_community_query_linked_group() -> anyhow::Result<()> {
     let community = client
         .client
         .community()
-        .create(CreateCommunityOptions::new("Query Linked Test"))
+        .create(CreateCommunityOptions::new("Query Linked Test")?)
         .await?;
 
     let group = client
@@ -360,10 +453,10 @@ async fn test_community_query_linked_group() -> anyhow::Result<()> {
         .await?;
 
     assert_eq!(metadata.id, group.metadata.id, "metadata JID should match");
-    assert_eq!(metadata.subject, "Queryable Sub");
+    assert_eq!(metadata.subject.as_deref(), Some("Queryable Sub"));
 
     info!(
-        "Queried linked group: {} (subject={})",
+        "Queried linked group: {} (subject={:?})",
         metadata.id, metadata.subject
     );
 
@@ -380,12 +473,12 @@ async fn test_community_join_subgroup() -> anyhow::Result<()> {
 
     let jid_b_pn = client_b
         .client
-        .get_pn()
+        .pn()
         .expect("Client B should have a PN JID")
         .to_non_ad();
     let jid_b_lid = client_b
         .client
-        .get_lid()
+        .lid()
         .expect("Client B should have a LID JID")
         .to_non_ad();
 
@@ -393,7 +486,7 @@ async fn test_community_join_subgroup() -> anyhow::Result<()> {
     let community = client_a
         .client
         .community()
-        .create(CreateCommunityOptions::new("Join Test Community"))
+        .create(CreateCommunityOptions::new("Join Test Community")?)
         .await?;
 
     let group = client_a
@@ -461,7 +554,7 @@ async fn test_community_get_linked_groups_participants() -> anyhow::Result<()> {
     let community = client
         .client
         .community()
-        .create(CreateCommunityOptions::new("Participants Test"))
+        .create(CreateCommunityOptions::new("Participants Test")?)
         .await?;
 
     // Link a subgroup so linked_groups_participants has something to return
@@ -487,14 +580,10 @@ async fn test_community_get_linked_groups_participants() -> anyhow::Result<()> {
         .get_linked_groups_participants(&community.metadata.id)
         .await?;
 
-    let own_pn = client
-        .client
-        .get_pn()
-        .expect("should have PN JID")
-        .to_non_ad();
+    let own_pn = client.client.pn().expect("should have PN JID").to_non_ad();
     let own_lid = client
         .client
-        .get_lid()
+        .lid()
         .expect("should have LID JID")
         .to_non_ad();
 
@@ -532,7 +621,7 @@ async fn test_community_subgroup_participant_counts() -> anyhow::Result<()> {
     let community = client
         .client
         .community()
-        .create(CreateCommunityOptions::new("Counts Test"))
+        .create(CreateCommunityOptions::new("Counts Test")?)
         .await?;
 
     // Link a subgroup

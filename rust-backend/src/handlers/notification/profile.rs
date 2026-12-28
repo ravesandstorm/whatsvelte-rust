@@ -1,6 +1,6 @@
 use crate::client::Client;
 use crate::lid_pn_cache::LearningSource;
-use crate::types::events::Event;
+use crate::types::events::{Event, EventKind};
 use log::{debug, warn};
 use std::sync::Arc;
 use wacore::types::events::{
@@ -34,7 +34,7 @@ pub(crate) fn handle_picture_notification(client: &Arc<Client>, node: &NodeRef<'
         "picture notification"
     );
 
-    let timestamp = notification_timestamp(node);
+    let timestamp = notification_timestamp(node, || client.runtime.wall_time_utc());
 
     // Look for <set>, <delete>, or <request> child to determine the action.
     // WhatsApp Web has two formats:
@@ -95,13 +95,15 @@ pub(crate) fn handle_picture_notification(client: &Arc<Client>, node: &NodeRef<'
         jid.observe(), author, picture_id
     );
 
-    let event = Event::PictureUpdate(PictureUpdate {
-        jid,
-        author,
-        timestamp,
-        removed,
-        picture_id,
-    });
+    let event = Event::PictureUpdate(
+        PictureUpdate::builder()
+            .jid(jid)
+            .maybe_author(author)
+            .timestamp(timestamp)
+            .removed(removed)
+            .maybe_picture_id(picture_id)
+            .build(),
+    );
     client.core.event_bus.dispatch(event);
 }
 
@@ -122,10 +124,10 @@ pub(crate) fn handle_status_notification(client: &Arc<Client>, node: &NodeRef<'_
         "status notification"
     );
 
-    let timestamp = notification_timestamp(node);
+    let timestamp = notification_timestamp(node, || client.runtime.wall_time_utc());
 
     if let Some(set_node) = node.get_optional_child("set") {
-        let status_text = match set_node.content.as_deref() {
+        let status_text = match set_node.content.as_ref() {
             Some(NodeContentRef::String(s)) => s.to_string(),
             Some(NodeContentRef::Bytes(b)) => String::from_utf8_lossy(b.as_ref()).into_owned(),
             _ => String::new(),
@@ -136,11 +138,13 @@ pub(crate) fn handle_status_notification(client: &Arc<Client>, node: &NodeRef<'_
             "Status update from {} (length={})", from.observe(), status_text.len()
         );
 
-        let event = Event::UserAboutUpdate(UserAboutUpdate {
-            jid: from,
-            status: status_text,
-            timestamp,
-        });
+        let event = Event::UserAboutUpdate(
+            UserAboutUpdate::builder()
+                .jid(from)
+                .status(status_text)
+                .timestamp(timestamp)
+                .build(),
+        );
         client.core.event_bus.dispatch(event);
     } else {
         debug!(
@@ -150,12 +154,18 @@ pub(crate) fn handle_status_notification(client: &Arc<Client>, node: &NodeRef<'_
     }
 }
 
-pub(crate) fn notification_timestamp(node: &NodeRef<'_>) -> chrono::DateTime<chrono::Utc> {
+fn parse_optional_timestamp_attr(node: &NodeRef<'_>, key: &str) -> Option<wacore::time::Timestamp> {
     node.attrs()
-        .optional_u64("t")
-        .and_then(|t| i64::try_from(t).ok())
+        .optional_u64(key)
+        .and_then(|secs| i64::try_from(secs).ok())
         .and_then(wacore::time::from_secs)
-        .unwrap_or_else(wacore::time::now_utc)
+}
+
+pub(crate) fn notification_timestamp(
+    node: &NodeRef<'_>,
+    now: impl FnOnce() -> wacore::time::Timestamp,
+) -> wacore::time::Timestamp {
+    parse_optional_timestamp_attr(node, "t").unwrap_or_else(now)
 }
 
 /// Learn LID-PN mappings from a contacts modify notification.
@@ -210,7 +220,7 @@ pub(crate) async fn learn_contact_modify_mappings(
 /// - `<sync after="..."/>` — server requests full contact re-sync.
 /// - `<add .../>` or `<remove .../>` — lightweight roster changes (ACK only).
 pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &NodeRef<'_>) {
-    let timestamp = notification_timestamp(node);
+    let timestamp = notification_timestamp(node, || client.runtime.wall_time_utc());
 
     let Some(child) = node.children().and_then(|children| children.first()) else {
         debug!(
@@ -232,10 +242,12 @@ pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &No
             };
 
             debug!(target: "Client/Contacts", "Contact updated for {}", jid.observe());
-            client
-                .core
-                .event_bus
-                .dispatch(Event::ContactUpdated(ContactUpdated { jid, timestamp }));
+            client.core.event_bus.dispatch(Event::ContactUpdated(
+                ContactUpdated::builder()
+                    .jid(jid)
+                    .timestamp(timestamp)
+                    .build(),
+            ));
         }
         "modify" => {
             // WA Web: old/new are PN JIDs, old_lid/new_lid are optional LID JIDs.
@@ -268,32 +280,32 @@ pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &No
             client
                 .core
                 .event_bus
-                .dispatch(Event::ContactNumberChanged(ContactNumberChanged {
-                    old_jid,
-                    new_jid,
-                    old_lid,
-                    new_lid,
-                    timestamp,
-                }));
+                .dispatch_with(EventKind::ContactNumberChanged, || {
+                    Event::ContactNumberChanged(
+                        ContactNumberChanged::builder()
+                            .old_jid(old_jid)
+                            .new_jid(new_jid)
+                            .maybe_old_lid(old_lid)
+                            .maybe_new_lid(new_lid)
+                            .timestamp(timestamp)
+                            .build(),
+                    )
+                });
         }
         "sync" => {
-            let after = child
-                .attrs()
-                .optional_u64("after")
-                .and_then(|after| wacore::time::from_secs(after as i64));
+            let after = parse_optional_timestamp_attr(child, "after");
 
             debug!(
                 target: "Client/Contacts",
                 "Contact sync requested after {:?}",
                 after
             );
-            client
-                .core
-                .event_bus
-                .dispatch(Event::ContactSyncRequested(ContactSyncRequested {
-                    after,
-                    timestamp,
-                }));
+            client.core.event_bus.dispatch(Event::ContactSyncRequested(
+                ContactSyncRequested::builder()
+                    .maybe_after(after)
+                    .timestamp(timestamp)
+                    .build(),
+            ));
         }
         "add" | "remove" => {
             debug!(
@@ -308,6 +320,98 @@ pub(crate) async fn handle_contacts_notification(client: &Arc<Client>, node: &No
                 "Ignoring unknown contacts notification child {:?}",
                 other
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{TestEventCollector, create_test_client};
+    use wacore::time::Timestamp;
+    use wacore_binary::builder::NodeBuilder;
+
+    #[tokio::test]
+    async fn contacts_sync_rejects_out_of_range_after_timestamps() {
+        let client = create_test_client().await;
+        let max_valid_secs = (Timestamp::MAX_MILLIS / 1000) as u64;
+        let min_wrapping_u64 = (Timestamp::MIN_MILLIS / 1000) as u64;
+
+        for raw in [
+            u64::MAX.to_string(),
+            min_wrapping_u64.to_string(),
+            (i64::MAX as u64 + 1).to_string(),
+            (max_valid_secs + 1).to_string(),
+            "-1".to_string(),
+            "not-a-timestamp".to_string(),
+        ] {
+            let collector = Arc::new(TestEventCollector::default());
+            let sub = client.subscribe_handler(collector.clone());
+
+            let node = NodeBuilder::new("notification")
+                .attr("type", "contacts")
+                .attr("from", "s.whatsapp.net")
+                .attr("id", "contacts-sync-oob")
+                .children([NodeBuilder::new("sync").attr("after", raw.as_str()).build()])
+                .build();
+
+            handle_contacts_notification(&client, &node.as_node_ref()).await;
+            drop(sub);
+
+            let events = collector.events();
+            assert_eq!(events.len(), 1, "raw={raw}");
+            match &*events[0] {
+                Event::ContactSyncRequested(ContactSyncRequested { after, .. }) => {
+                    assert_eq!(
+                        *after, None,
+                        "out-of-range after={raw} must not wrap into a valid timestamp"
+                    );
+                }
+                other => panic!("unexpected event for raw={raw}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn contacts_sync_preserves_valid_after_timestamps() {
+        let client = create_test_client().await;
+        let max_valid_secs = Timestamp::MAX_MILLIS / 1000;
+        let max_valid_str = max_valid_secs.to_string();
+
+        for (raw, expected) in [
+            (Some("0"), Some(Timestamp::UNIX_EPOCH)),
+            (Some("1773519041"), wacore::time::from_secs(1_773_519_041)),
+            (
+                Some(max_valid_str.as_str()),
+                wacore::time::from_secs(max_valid_secs),
+            ),
+            (None, None),
+        ] {
+            let collector = Arc::new(TestEventCollector::default());
+            let sub = client.subscribe_handler(collector.clone());
+
+            let sync_child = match raw {
+                Some(v) => NodeBuilder::new("sync").attr("after", v).build(),
+                None => NodeBuilder::new("sync").build(),
+            };
+            let node = NodeBuilder::new("notification")
+                .attr("type", "contacts")
+                .attr("from", "s.whatsapp.net")
+                .attr("id", "contacts-sync-valid")
+                .children([sync_child])
+                .build();
+
+            handle_contacts_notification(&client, &node.as_node_ref()).await;
+            drop(sub);
+
+            let events = collector.events();
+            assert_eq!(events.len(), 1, "raw={raw:?}");
+            match &*events[0] {
+                Event::ContactSyncRequested(ContactSyncRequested { after, .. }) => {
+                    assert_eq!(*after, expected, "raw={raw:?}");
+                }
+                other => panic!("unexpected event for raw={raw:?}: {other:?}"),
+            }
         }
     }
 }

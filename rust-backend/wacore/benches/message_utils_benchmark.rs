@@ -3,6 +3,8 @@
 //! pad/encode steps every outgoing message pays before encryption, and the
 //! unpad/decode steps every incoming message pays after decryption.
 
+#![allow(clippy::disallowed_methods)]
+
 use divan::black_box;
 use wacore::messages::MessageUtils;
 use wacore_binary::jid::Jid;
@@ -10,6 +12,102 @@ use waproto::whatsapp as wa;
 
 fn main() {
     divan::main();
+}
+
+// The nested image and quoted message exercise traversal-cache entries. The
+// synthetic future field appears on either side of a known oneof alternative,
+// to measure both decode positions. Encode measures the known fixture because
+// the current generated owned and borrowed codecs discard unknown fields.
+#[allow(clippy::field_reassign_with_default)] // Also works with non-exhaustive generated messages.
+fn oneof_wire(shape: &str) -> Vec<u8> {
+    use waproto::protobuf::Message as _;
+    let quoted = wa::Message::default().with_conversation("Synthetic quoted text");
+    let mut context = wa::ContextInfo::default();
+    context.quoted_message = Some(quoted).into();
+    let mut image = wa::message::ImageMessage::default()
+        .with_caption("Synthetic image caption")
+        .with_jpeg_thumbnail(vec![0x5a; 64]);
+    image.context_info = Some(context).into();
+    let mut header =
+        wa::message::interactive_message::Header::default().with_title("Synthetic header");
+    header.media =
+        Some(wa::message::interactive_message::header::Media::ImageMessage(Box::new(image)));
+    let known = header.encode_to_vec();
+    let future = [0xc2, 0x3e, 4, 11, 22, 33, 44];
+    match shape {
+        "known" => known,
+        "future_first" => [future.as_slice(), known.as_slice()].concat(),
+        "future_last" => [known.as_slice(), future.as_slice()].concat(),
+        _ => unreachable!("declared benchmark shape"),
+    }
+}
+
+#[divan::bench]
+fn bench_oneof_owned_encode(bencher: divan::Bencher) {
+    use waproto::protobuf::Message as _;
+    let wire = oneof_wire("known");
+    let message = wa::message::interactive_message::Header::decode_from_slice(&wire)
+        .expect("valid synthetic oneof fixture");
+    assert_eq!(message.encode_to_vec(), wire);
+    bencher.bench(|| black_box(black_box(&message).encode_to_vec()));
+}
+
+#[divan::bench]
+fn bench_oneof_view_encode(bencher: divan::Bencher) {
+    use waproto::protobuf::{MessageView as _, ViewEncode as _};
+    let wire = oneof_wire("known");
+    let message = wa::message::interactive_message::HeaderView::decode_view(&wire)
+        .expect("valid synthetic oneof fixture");
+    assert_eq!(message.encode_to_vec(), wire);
+    bencher.bench(|| black_box(black_box(&message).encode_to_vec()));
+}
+
+#[divan::bench]
+fn bench_clone_message_media(bencher: divan::Bencher) {
+    let mut context = wa::ContextInfo::default();
+    context.quoted_message = Some(wa::Message::default().with_conversation("quoted")).into();
+    let mut image = wa::message::ImageMessage::default()
+        .with_caption("Synthetic image")
+        .with_jpeg_thumbnail(vec![0x5a; 1024]);
+    image.context_info = Some(context).into();
+    let mut message = wa::Message::default();
+    message.image_message = Some(image).into();
+    bencher.bench(|| black_box(black_box(&message).clone()));
+}
+
+#[divan::bench]
+fn bench_clone_message_text_reply(bencher: divan::Bencher) {
+    let mut context = wa::ContextInfo::default();
+    context.quoted_message = Some(wa::Message::default().with_conversation("quoted")).into();
+    let mut text = wa::message::ExtendedTextMessage::default().with_text("Synthetic reply");
+    text.context_info = Some(context).into();
+    let mut message = wa::Message::default();
+    message.extended_text_message = Some(text).into();
+    bencher.bench(|| black_box(black_box(&message).clone()));
+}
+
+#[divan::bench(args = ["known", "future_first", "future_last"])]
+fn bench_oneof_owned_decode(bencher: divan::Bencher, shape: &str) {
+    use waproto::protobuf::Message as _;
+    let wire = oneof_wire(shape);
+    bencher.bench(|| {
+        black_box(
+            wa::message::interactive_message::Header::decode_from_slice(black_box(&wire))
+                .expect("valid synthetic oneof fixture"),
+        )
+    });
+}
+
+#[divan::bench(args = ["known", "future_first", "future_last"])]
+fn bench_oneof_view_decode(bencher: divan::Bencher, shape: &str) {
+    use waproto::protobuf::MessageView as _;
+    let wire = oneof_wire(shape);
+    bencher.bench(|| {
+        black_box(
+            wa::message::interactive_message::HeaderView::decode_view(black_box(&wire))
+                .expect("valid synthetic oneof fixture"),
+        )
+    });
 }
 
 fn setup_device_list(users: usize, devices_per_user: u16) -> Vec<Jid> {
@@ -34,18 +132,34 @@ fn bench_participant_list_hash_1600(bencher: divan::Bencher) {
         });
 }
 
+/// 4 members x 2 devices: the phash input of a DM or a small group, which is
+/// the shape most sends actually have and the one the 1600-device arm above
+/// says nothing about -- there every buffer spills, so only this arm shows
+/// what the inline range storage is worth.
+#[divan::bench]
+fn bench_participant_list_hash_8(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(|| setup_device_list(4, 2))
+        .bench_refs(|devices| {
+            black_box(MessageUtils::participant_list_hash(black_box(&**devices)).unwrap())
+        });
+}
+
 fn text_message() -> wa::Message {
-    wa::Message {
-        extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-            text: Some("Benchmark message with a realistic amount of text content.".into()),
-            context_info: Some(Box::new(wa::ContextInfo {
-                stanza_id: Some("3EB0F4E1D2C3B4A59687".into()),
-                participant: Some("5511999990000@s.whatsapp.net".into()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        })),
-        ..Default::default()
+    {
+        let mut proto = wa::Message::default();
+        proto.extended_text_message = waproto::protobuf::MessageField::some({
+            let mut proto = wa::message::ExtendedTextMessage::default();
+            proto.text = Some("Benchmark message with a realistic amount of text content.".into());
+            proto.context_info = waproto::protobuf::MessageField::some({
+                let mut proto = wa::ContextInfo::default();
+                proto.stanza_id = Some("3EB0F4E1D2C3B4A59687".into());
+                proto.participant = Some("5511999990000@s.whatsapp.net".into());
+                proto
+            });
+            proto
+        });
+        proto
     }
 }
 
@@ -58,47 +172,65 @@ fn bench_encode_and_pad(bencher: divan::Bencher) {
         .bench_refs(|msg| black_box(MessageUtils::encode_and_pad(black_box(msg))));
 }
 
+/// Unpads per measured iteration in `bench_unpad_message_ref`.
+///
+/// CodSpeed's simulation runs one iteration, and one unpad is a few dozen
+/// instructions: a single call was ~95% simulated cache misses, whose count
+/// follows the runner CPU and moved the row by up to a third.
+const UNPAD_BATCH: usize = 4096;
+
 /// Unpad of a received plaintext: runs once per decrypted message.
 #[divan::bench]
 fn bench_unpad_message_ref(bencher: divan::Bencher) {
     bencher
+        .counter(divan::counter::ItemsCount::new(UNPAD_BATCH))
         .with_inputs(|| {
-            use prost::Message as _;
-            MessageUtils::pad_message_v2(text_message().encode_to_vec())
+            use waproto::protobuf::Message as _;
+            // A fixed v2 pad: `pad_message_v2` draws 1..=16 bytes at random,
+            // and unpad's cost depends on that length.
+            const PAD: u8 = 16;
+            let mut padded = text_message().encode_to_vec();
+            padded.resize(padded.len() + usize::from(PAD), PAD);
+            padded
         })
         .bench_refs(|padded| {
-            black_box(
-                MessageUtils::unpad_message_ref(black_box(padded), 2)
-                    .unwrap()
-                    .len(),
-            )
+            for _ in 0..UNPAD_BATCH {
+                black_box(
+                    MessageUtils::unpad_message_ref(black_box(&*padded), 2)
+                        .unwrap()
+                        .len(),
+                );
+            }
         });
 }
 
 fn dm_shape(shape: &str) -> wa::Message {
     match shape {
         "text_reply" => text_message(),
-        "media_refs" => wa::Message {
-            image_message: Some(Box::new(wa::message::ImageMessage {
-                url: Some("https://mmg.whatsapp.net/v/t62.7118-24/abc123".into()),
-                direct_path: Some("/v/t62.7118-24/abc123".into()),
-                mimetype: Some("image/jpeg".into()),
-                caption: Some("Benchmark media caption".into()),
-                media_key: Some(vec![0xA5; 32]),
-                file_sha256: Some(vec![0x11; 32]),
-                file_enc_sha256: Some(vec![0x22; 32]),
-                file_length: Some(184_320),
-                height: Some(1280),
-                width: Some(960),
-                jpeg_thumbnail: Some(vec![0x7F; 6 * 1024]),
-                ..Default::default()
-            })),
-            ..Default::default()
-        },
-        "large_text" => wa::Message {
-            conversation: Some("Lorem ipsum dolor sit amet 0123456789 ".repeat(108)),
-            ..Default::default()
-        },
+        "media_refs" => {
+            let mut proto = wa::Message::default();
+            proto.image_message = waproto::protobuf::MessageField::some({
+                let mut proto = wa::message::ImageMessage::default();
+                proto.url = Some("https://mmg.whatsapp.net/v/t62.7118-24/abc123".into());
+                proto.direct_path = Some("/v/t62.7118-24/abc123".into());
+                proto.mimetype = Some("image/jpeg".into());
+                proto.caption = Some("Benchmark media caption".into());
+                proto.media_key = Some(vec![0xA5; 32]);
+                proto.file_sha256 = Some(vec![0x11; 32]);
+                proto.file_enc_sha256 = Some(vec![0x22; 32]);
+                proto.file_length = Some(184_320);
+                proto.height = Some(1280);
+                proto.width = Some(960);
+                proto.jpeg_thumbnail = Some(vec![0x7F; 6 * 1024]);
+                proto
+            });
+            proto
+        }
+        "large_text" => {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("Lorem ipsum dolor sit amet 0123456789 ".repeat(108));
+            proto
+        }
         other => unreachable!("unknown shape {other}"),
     }
 }
@@ -107,14 +239,17 @@ fn recv_shape(shape: &str) -> wa::Message {
     match shape {
         // The first group message from a sender carries the SKDM inline
         // alongside the content.
-        "group_skdm_text" => wa::Message {
-            sender_key_distribution_message: Some(wa::message::SenderKeyDistributionMessage {
-                group_id: Some("120363000000000001@g.us".into()),
-                axolotl_sender_key_distribution_message: Some(vec![0x33; 350]),
-            }),
-            conversation: Some("Benchmark group message with realistic text.".into()),
-            ..Default::default()
-        },
+        "group_skdm_text" => {
+            let mut proto = wa::Message::default();
+            proto.sender_key_distribution_message = waproto::protobuf::MessageField::some({
+                let mut proto = wa::message::SenderKeyDistributionMessage::default();
+                proto.group_id = Some("120363000000000001@g.us".into());
+                proto.axolotl_sender_key_distribution_message = Some(vec![0x33; 350]);
+                proto
+            });
+            proto.conversation = Some("Benchmark group message with realistic text.".into());
+            proto
+        }
         other => dm_shape(other),
     }
 }
@@ -126,7 +261,7 @@ fn recv_shape(shape: &str) -> wa::Message {
 fn bench_decode_plaintext(bencher: divan::Bencher, shape: &str) {
     bencher
         .with_inputs(|| {
-            use prost::Message as _;
+            use waproto::protobuf::Message as _;
             MessageUtils::pad_message_v2(recv_shape(shape).encode_to_vec())
         })
         .bench_refs(|padded| {
@@ -157,7 +292,7 @@ fn bench_dm_send_encode_work(bencher: divan::Bencher, shape: &str) {
                 "3EB0BENCHBENCHBENCH01",
                 &own_jid,
                 &to_jid,
-                extract_message_secret(message),
+                extract_message_secret(message).as_ref(),
             );
             let extra_context = reporting_result.as_ref().map(reporting_context_info);
             let plaintexts = MessageUtils::encode_dm_plaintexts(
@@ -251,9 +386,9 @@ fn bench_parse_message_info(bencher: divan::Bencher, shape: &str) {
 
     bencher
         .with_inputs(|| {
-            let bytes = wacore_binary::marshal::marshal(&msg_info_node(shape)).unwrap();
-            // marshal prefixes a flag byte; the receive path strips it in unpack.
-            OwnedNodeRef::new(bytes[1..].to_vec()).unwrap()
+            let packed = wacore_binary::marshal::marshal(&msg_info_node(shape)).unwrap();
+            let node_bytes = wacore_binary::util::unpack(&packed).unwrap().into_owned();
+            OwnedNodeRef::new(node_bytes).unwrap()
         })
         .bench_refs(|owned| {
             black_box(

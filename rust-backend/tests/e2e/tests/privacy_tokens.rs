@@ -1,5 +1,5 @@
 use e2e_tests::{
-    TestClient, restricted_push_name, scenario_push_name, send_and_expect_text, text_msg,
+    TestClient, has_child, restricted_push_name, scenario_push_name, send_and_expect_text, text_msg,
 };
 use log::info;
 use std::sync::Arc;
@@ -7,13 +7,8 @@ use wacore::store::traits::TcTokenEntry;
 use wacore::types::events::Event;
 use wacore_binary::OwnedNodeRef;
 use wacore_binary::node::Node;
-use whatsapp_rust::{NodeFilter, SendOptions};
-
-fn has_child(node: &Node, tag: &str) -> bool {
-    node.children()
-        .map(|children| children.iter().any(|child| child.tag == tag))
-        .unwrap_or(false)
-}
+use whatsapp_rust::waproto::whatsapp::history_sync::HistorySyncType;
+use whatsapp_rust::{MessageId, NodeFilter, SendOptions, SendRequest};
 
 fn has_descendant(node: &Node, tag: &str) -> bool {
     node.children().is_some_and(|children| {
@@ -52,13 +47,9 @@ async fn send_message_and_expect_463_with_id(
 
     let returned_id = sender
         .client
-        .send_message_with_options(
-            recipient_jid.clone(),
-            text_msg(text),
-            SendOptions {
-                message_id: Some(msg_id.clone()),
-                ..Default::default()
-            },
+        .send(
+            SendRequest::new(recipient_jid, text_msg(text))
+                .with_options(SendOptions::default().with_message_id(MessageId::new(&msg_id)?)),
         )
         .await?
         .message_id;
@@ -78,7 +69,10 @@ async fn send_message_and_expect_463_with_id(
     recipient
         .assert_no_event(
             5,
-            move |e| matches!(e, wacore::types::events::Event::Message(msg, _) if msg.conversation.as_deref() == Some(expected_text.as_str())),
+            move |e| {
+                e.messages()
+                    .any(|m| m.message.conversation.as_deref() == Some(expected_text.as_str()))
+            },
             "restricted recipient should not receive first-contact message without privacy token",
         )
         .await?;
@@ -123,7 +117,7 @@ async fn test_issue_tokens_api_delivers_notification_and_updates_index() -> anyh
 
     let jid_b_lid = client_b
         .client
-        .get_lid()
+        .lid()
         .expect("B should have LID after connect");
     let issued = client_a
         .client
@@ -236,8 +230,8 @@ async fn test_tc_token_notification_reaches_all_connected_devices() -> anyhow::R
     let mut client_b1 = TestClient::connect_as("e2e_tctok_multi_b1", &shared_b_name).await?;
     let client_b2 = TestClient::connect_as("e2e_tctok_multi_b2", &shared_b_name).await?;
 
-    let phone_b1 = client_b1.client.get_pn().expect("B1 should have JID");
-    let phone_b2 = client_b2.client.get_pn().expect("B2 should have JID");
+    let phone_b1 = client_b1.client.pn().expect("B1 should have JID");
+    let phone_b2 = client_b2.client.pn().expect("B2 should have JID");
     assert_eq!(
         phone_b1.user, phone_b2.user,
         "B devices should share a phone"
@@ -334,7 +328,7 @@ async fn test_prune_expired_tc_tokens_removes_only_stale_entries() -> anyhow::Re
         .put_tc_token(
             &expired_key,
             &TcTokenEntry {
-                token: vec![0x01],
+                token: wacore::types::byte_roles::TcToken::from_vec(vec![0x01]),
                 token_timestamp: 1,
                 sender_timestamp: None,
             },
@@ -344,7 +338,7 @@ async fn test_prune_expired_tc_tokens_removes_only_stale_entries() -> anyhow::Re
         .put_tc_token(
             &fresh_key,
             &TcTokenEntry {
-                token: vec![0x02],
+                token: wacore::types::byte_roles::TcToken::from_vec(vec![0x02]),
                 token_timestamp: now,
                 sender_timestamp: Some(now),
             },
@@ -395,7 +389,7 @@ async fn test_only_nct_send_ab_without_salt_still_receives_463() -> anyhow::Resu
 
     let jid_a_lid = client_a
         .client
-        .get_lid()
+        .lid()
         .expect("restricted recipient should have a LID");
     let msg_id = format!("E2ECSNEG1{}", uuid::Uuid::new_v4().simple());
     let sent_msg_id = msg_id.clone();
@@ -412,9 +406,13 @@ async fn test_only_nct_send_ab_without_salt_still_receives_463() -> anyhow::Resu
         .await
         .map_err(|_| anyhow::anyhow!("Timed out waiting for sent message node"))?
         .map_err(|_| anyhow::anyhow!("sent message waiter was canceled"))?;
+    // A 1:1 `to` carries the recipient's BARE LID (device-stripped); the device is
+    // addressed per-recipient in the enc fan-out, never on `to`. `lid()` returns
+    // the account's own device-suffixed LID (e.g. `:33`, matching the real WA
+    // `<success lid="…:33@lid">`), so compare against the non-AD form.
     assert_eq!(
         sent.attrs.get("to").map(|v| v.to_string()),
-        Some(jid_a_lid.to_string())
+        Some(jid_a_lid.to_non_ad_string())
     );
     assert!(!has_child(&sent, "tctoken"));
     assert!(!has_child(&sent, "cstoken"));
@@ -454,7 +452,7 @@ async fn test_send_and_syncd_ab_without_delivery_still_receives_463() -> anyhow:
 
     let jid_a_lid = client_a
         .client
-        .get_lid()
+        .lid()
         .expect("restricted recipient should have a LID");
     let msg_id = format!("E2ECSNEG2{}", uuid::Uuid::new_v4().simple());
     let sent_msg_id = msg_id.clone();
@@ -471,9 +469,13 @@ async fn test_send_and_syncd_ab_without_delivery_still_receives_463() -> anyhow:
         .await
         .map_err(|_| anyhow::anyhow!("Timed out waiting for sent message node"))?
         .map_err(|_| anyhow::anyhow!("sent message waiter was canceled"))?;
+    // A 1:1 `to` carries the recipient's BARE LID (device-stripped); the device is
+    // addressed per-recipient in the enc fan-out, never on `to`. `lid()` returns
+    // the account's own device-suffixed LID (e.g. `:33`, matching the real WA
+    // `<success lid="…:33@lid">`), so compare against the non-AD form.
     assert_eq!(
         sent.attrs.get("to").map(|v| v.to_string()),
-        Some(jid_a_lid.to_string())
+        Some(jid_a_lid.to_non_ad_string())
     );
     assert!(!has_child(&sent, "tctoken"));
     assert!(!has_child(&sent, "cstoken"));
@@ -514,18 +516,19 @@ async fn test_history_sync_nct_salt_enables_cstoken_first_contact() -> anyhow::R
 
     let jid_a_lid = client_a
         .client
-        .get_lid()
+        .lid()
         .expect("restricted recipient should have a LID");
     let sent_waiter = client_b.next_sent_message_waiter();
     client_b
         .client
-        .send_message_with_options(
-            jid_a_lid,
-            text_msg("history-sync cstoken first contact"),
-            SendOptions {
-                message_id: Some(format!("E2ECSHIST{}", uuid::Uuid::new_v4().simple())),
-                ..Default::default()
-            },
+        .send(
+            SendRequest::new(&jid_a_lid, text_msg("history-sync cstoken first contact"))
+                .with_options(
+                    SendOptions::default().with_message_id(MessageId::new(format!(
+                        "E2ECSHIST{}",
+                        uuid::Uuid::new_v4().simple()
+                    ))?),
+                ),
         )
         .await?;
     let sent = tokio::time::timeout(tokio::time::Duration::from_secs(10), sent_waiter)
@@ -580,18 +583,18 @@ async fn test_cstoken_only_first_contact_succeeds_when_tctoken_disabled() -> any
 
     let jid_a_lid = client_a
         .client
-        .get_lid()
+        .lid()
         .expect("restricted recipient should have a LID");
     let sent_waiter = client_b.next_sent_message_waiter();
     client_b
         .client
-        .send_message_with_options(
-            jid_a_lid,
-            text_msg("cstoken-only first contact"),
-            SendOptions {
-                message_id: Some(format!("E2ECSONLY{}", uuid::Uuid::new_v4().simple())),
-                ..Default::default()
-            },
+        .send(
+            SendRequest::new(&jid_a_lid, text_msg("cstoken-only first contact")).with_options(
+                SendOptions::default().with_message_id(MessageId::new(format!(
+                    "E2ECSONLY{}",
+                    uuid::Uuid::new_v4().simple()
+                ))?),
+            ),
         )
         .await?;
     let sent = tokio::time::timeout(tokio::time::Duration::from_secs(10), sent_waiter)
@@ -640,18 +643,18 @@ async fn test_syncd_nct_salt_enables_cstoken_first_contact() -> anyhow::Result<(
 
     let jid_a_lid = client_a
         .client
-        .get_lid()
+        .lid()
         .expect("restricted recipient should have a LID");
     let sent_waiter = client_b.next_sent_message_waiter();
     client_b
         .client
-        .send_message_with_options(
-            jid_a_lid,
-            text_msg("syncd cstoken first contact"),
-            SendOptions {
-                message_id: Some(format!("E2ECSSYN{}", uuid::Uuid::new_v4().simple())),
-                ..Default::default()
-            },
+        .send(
+            SendRequest::new(&jid_a_lid, text_msg("syncd cstoken first contact")).with_options(
+                SendOptions::default().with_message_id(MessageId::new(format!(
+                    "E2ECSSYN{}",
+                    uuid::Uuid::new_v4().simple()
+                ))?),
+            ),
         )
         .await?;
     let sent = tokio::time::timeout(tokio::time::Duration::from_secs(10), sent_waiter)
@@ -697,7 +700,7 @@ async fn test_clearing_nct_salt_locally_makes_first_contact_fail_again() -> anyh
 
     let jid_a_lid = client_a
         .client
-        .get_lid()
+        .lid()
         .expect("restricted recipient should have a LID");
     client_b
         .client
@@ -726,7 +729,7 @@ async fn test_clearing_nct_salt_locally_makes_first_contact_fail_again() -> anyh
     let mut client_c = TestClient::connect_as("e2e_cstok_remove_c", &restricted_name_c).await?;
     let jid_c_lid = client_c
         .client
-        .get_lid()
+        .lid()
         .expect("restricted recipient should have a LID");
     send_first_message_and_expect_463(
         &client_b,
@@ -775,13 +778,13 @@ async fn test_tctoken_only_reply_succeeds_when_cstoken_disabled() -> anyhow::Res
     let sent_waiter = client_b.next_sent_message_waiter();
     client_b
         .client
-        .send_message_with_options(
-            jid_a.clone(),
-            text_msg("tctoken-only reply"),
-            SendOptions {
-                message_id: Some(format!("E2ETCONLY{}", uuid::Uuid::new_v4().simple())),
-                ..Default::default()
-            },
+        .send(
+            SendRequest::new(&jid_a, text_msg("tctoken-only reply")).with_options(
+                SendOptions::default().with_message_id(MessageId::new(format!(
+                    "E2ETCONLY{}",
+                    uuid::Uuid::new_v4().simple()
+                ))?),
+            ),
         )
         .await?;
     let sent = tokio::time::timeout(tokio::time::Duration::from_secs(10), sent_waiter)
@@ -815,15 +818,36 @@ async fn test_nct_salt_survives_reconnect_and_still_allows_first_contact() -> an
     let mut client_b = TestClient::connect_as("e2e_cstok_recon_b", &sender_name).await?;
 
     let before_reconnect = client_b.wait_for_nct_salt(10).await?;
-    client_b.reconnect_and_wait().await?;
+    let is_last_history_chunk = |event: &Event| {
+        matches!(event, Event::HistorySync(sync)
+            if sync.sync_type() == HistorySyncType::NON_BLOCKING_DATA as i32)
+    };
+    client_b
+        .wait_for_event(15, is_last_history_chunk)
+        .await
+        .map_err(|e| anyhow::anyhow!("Bartender's initial history did not finish: {e}"))?;
+
+    client_b.go_offline().await?;
+    assert_eq!(
+        client_b.wait_for_nct_salt(5).await?,
+        before_reconnect,
+        "NCT salt should survive disconnect"
+    );
+    client_b.come_back_online();
+
+    // Bartender creates fresh primary Signal sessions during reconnect history.
+    // Connected and startup sync can both complete before that history arrives.
+    client_b
+        .wait_for_event(15, is_last_history_chunk)
+        .await
+        .map_err(|e| anyhow::anyhow!("Bartender's reconnect history did not finish: {e}"))?;
     client_b
         .client
-        .wait_for_startup_sync(tokio::time::Duration::from_secs(15))
+        .wait_for_session_ready(tokio::time::Duration::from_secs(10))
         .await?;
-
-    let after_reconnect = client_b.wait_for_nct_salt(5).await?;
     assert_eq!(
-        after_reconnect, before_reconnect,
+        client_b.wait_for_nct_salt(5).await?,
+        before_reconnect,
         "NCT salt should survive reconnect"
     );
 
@@ -835,18 +859,18 @@ async fn test_nct_salt_survives_reconnect_and_still_allows_first_contact() -> an
 
     let jid_a_lid = client_a
         .client
-        .get_lid()
+        .lid()
         .expect("restricted recipient should have a LID");
+    let message_id = format!("E2ECSRECON{}", uuid::Uuid::new_v4().simple());
+    let ack_waiter = client_b
+        .client
+        .wait_for_node(NodeFilter::tag("ack").attr("id", message_id.clone()));
     let sent_waiter = client_b.next_sent_message_waiter();
     client_b
         .client
-        .send_message_with_options(
-            jid_a_lid,
-            text_msg("reconnect cstoken first contact"),
-            SendOptions {
-                message_id: Some(format!("E2ECSRECON{}", uuid::Uuid::new_v4().simple())),
-                ..Default::default()
-            },
+        .send(
+            SendRequest::new(&jid_a_lid, text_msg("reconnect cstoken first contact"))
+                .with_options(SendOptions::default().with_message_id(MessageId::new(&message_id)?)),
         )
         .await?;
     let sent = tokio::time::timeout(tokio::time::Duration::from_secs(10), sent_waiter)
@@ -855,6 +879,18 @@ async fn test_nct_salt_survives_reconnect_and_still_allows_first_contact() -> an
         .map_err(|_| anyhow::anyhow!("sent message waiter was canceled"))?;
     assert!(has_child(&sent, "cstoken"));
     assert!(!has_child(&sent, "tctoken"));
+    let ack = tokio::time::timeout(tokio::time::Duration::from_secs(10), ack_waiter)
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out waiting for first-contact message ack"))?
+        .map_err(|_| anyhow::anyhow!("first-contact message ack waiter was canceled"))?;
+    assert!(
+        ack.get()
+            .get_attr("class")
+            .is_some_and(|value| value.as_str() == "message")
+            && ack.get().get_attr("error").is_none(),
+        "server rejected the first-contact message: {:?}",
+        ack.get()
+    );
     client_a
         .wait_for_text("reconnect cstoken first contact", 30)
         .await?;
@@ -914,13 +950,9 @@ async fn test_pn_target_first_contact_uses_cstoken_after_lid_resolution() -> any
     let sent_waiter = client_b.sent_message_waiter(&msg_id);
     client_b
         .client
-        .send_message_with_options(
-            jid_a_pn.clone(),
-            text_msg("pn-target cstoken first contact"),
-            SendOptions {
-                message_id: Some(msg_id),
-                ..Default::default()
-            },
+        .send(
+            SendRequest::new(&jid_a_pn, text_msg("pn-target cstoken first contact"))
+                .with_options(SendOptions::default().with_message_id(MessageId::new(msg_id)?)),
         )
         .await?;
     let sent = tokio::time::timeout(tokio::time::Duration::from_secs(10), sent_waiter)
@@ -966,7 +998,9 @@ async fn test_restricted_profile_picture_requires_tctoken() -> anyhow::Result<()
     client_a
         .client
         .profile()
-        .set_profile_picture(vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        .set_profile_picture(whatsapp_rust::ProfilePictureBytes::from_vec(vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10,
+        ]))
         .await?;
 
     let jid_a = client_a.jid().await;
@@ -980,8 +1014,11 @@ async fn test_restricted_profile_picture_requires_tctoken() -> anyhow::Result<()
     );
     let denied = client_b
         .client
-        .contacts()
-        .get_profile_picture(&jid_a, false)
+        .pictures()
+        .lookup(whatsapp_rust::ProfilePictureRequest::new(
+            whatsapp_rust::ProfilePictureTarget::Contact(&jid_a),
+            whatsapp_rust::ProfilePictureType::Full,
+        ))
         .await?;
     let denied_node = tokio::time::timeout(tokio::time::Duration::from_secs(10), denied_waiter)
         .await
@@ -990,7 +1027,7 @@ async fn test_restricted_profile_picture_requires_tctoken() -> anyhow::Result<()
     assert!(!has_descendant(&denied_node, "tctoken"));
     assert!(!has_descendant(&denied_node, "cstoken"));
     assert!(
-        denied.is_none(),
+        matches!(denied, whatsapp_rust::ProfilePictureLookup::NotAuthorized),
         "restricted profile picture should be hidden without a tc token"
     );
 
@@ -1013,8 +1050,11 @@ async fn test_restricted_profile_picture_requires_tctoken() -> anyhow::Result<()
     );
     let allowed = client_b
         .client
-        .contacts()
-        .get_profile_picture(&jid_a, false)
+        .pictures()
+        .lookup(whatsapp_rust::ProfilePictureRequest::new(
+            whatsapp_rust::ProfilePictureTarget::Contact(&jid_a),
+            whatsapp_rust::ProfilePictureType::Full,
+        ))
         .await?;
     let allowed_node = tokio::time::timeout(tokio::time::Duration::from_secs(10), allowed_waiter)
         .await
@@ -1023,7 +1063,7 @@ async fn test_restricted_profile_picture_requires_tctoken() -> anyhow::Result<()
     assert!(has_descendant(&allowed_node, "tctoken"));
     assert!(!has_descendant(&allowed_node, "cstoken"));
     assert!(
-        allowed.is_some(),
+        allowed.is_found(),
         "restricted profile picture should be visible once tc token exists"
     );
 
@@ -1041,6 +1081,7 @@ async fn test_restricted_presence_subscribe_requires_tctoken() -> anyhow::Result
     let mut client_b = TestClient::connect("e2e_presence_priv_b").await?;
 
     let jid_a = client_a.jid().await;
+    let presence_from_a = client_a.client.lid().expect("paired LID").to_non_ad();
     let jid_b = client_b.jid().await;
 
     let denied_waiter = client_b.client.wait_for_sent_node(
@@ -1056,32 +1097,47 @@ async fn test_restricted_presence_subscribe_requires_tctoken() -> anyhow::Result
     assert!(!has_child(&denied_node, "tctoken"));
     assert!(!has_child(&denied_node, "cstoken"));
 
+    // Finish the denied request before publishing. No token has been issued yet.
+    client_b
+        .client
+        .execute(wacore::iq::keepalive::KeepaliveSpec::with_timeout(
+            tokio::time::Duration::from_secs(2),
+        ))
+        .await?;
     client_a.client.presence().set_unavailable().await?;
+    client_a
+        .client
+        .execute(wacore::iq::keepalive::KeepaliveSpec::with_timeout(
+            tokio::time::Duration::from_secs(2),
+        ))
+        .await?;
     client_b
         .assert_no_event(
             5,
-            |e| matches!(e, Event::Presence(update) if update.from == jid_a && update.unavailable),
+            |event| {
+                matches!(event,
+                    Event::Presence(update) if update.from == presence_from_a
+                        && update.status == whatsapp_rust::PresenceStatus::Unavailable
+                )
+            },
             "restricted presence subscribe without tctoken should not deliver updates",
         )
         .await?;
 
-    send_and_expect_text(
-        &client_a.client,
-        &mut client_b,
-        &jid_b,
-        "seed presence tc token",
-        30,
-    )
-    .await?;
-    let key_a = client_a.tc_token_key().await?;
-    client_b.wait_for_tc_token(&key_a, 10).await?;
-
+    // The token notification automatically retries the pending subscription.
+    // Capture it before seeding, and accept either order of message decryption
+    // and the now-authorized immediate presence reply.
     let allowed_waiter = client_b.client.wait_for_sent_node(
         NodeFilter::tag("presence")
             .attr("type", "subscribe")
             .attr("to", jid_a.to_string()),
     );
-    client_b.client.presence().subscribe(&jid_a).await?;
+    client_a
+        .client
+        .send_message(jid_b.clone(), text_msg("seed presence tc token"))
+        .await?;
+    let key_a = client_a.tc_token_key().await?;
+    client_b.wait_for_tc_token(&key_a, 10).await?;
     let allowed_node = tokio::time::timeout(tokio::time::Duration::from_secs(10), allowed_waiter)
         .await
         .map_err(|_| anyhow::anyhow!("Timed out waiting for allowed presence subscribe"))?
@@ -1089,18 +1145,25 @@ async fn test_restricted_presence_subscribe_requires_tctoken() -> anyhow::Result
     assert!(has_child(&allowed_node, "tctoken"));
     assert!(!has_child(&allowed_node, "cstoken"));
 
-    let _ = client_b
-        .wait_for_event(
-            5,
-            |e| matches!(e, Event::Presence(update) if update.from == jid_a && update.unavailable),
-        )
+    let mut saw_message = false;
+    let mut saw_presence = false;
+    client_b
+        .wait_for_event(10, |event| {
+            saw_message |= event.messages().any(|message| {
+                message.message.conversation.as_deref() == Some("seed presence tc token")
+            });
+            saw_presence |= matches!(event, Event::Presence(update)
+            if update.from == presence_from_a
+                && update.status == whatsapp_rust::PresenceStatus::Unavailable);
+            saw_message && saw_presence
+        })
         .await?;
 
     client_a.client.presence().set_available().await?;
     let _ = client_b
         .wait_for_event(
             10,
-            |e| matches!(e, Event::Presence(update) if update.from == jid_a && !update.unavailable),
+            |e| matches!(e, Event::Presence(update) if update.from == presence_from_a && update.status == whatsapp_rust::PresenceStatus::Available),
         )
         .await?;
 

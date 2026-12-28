@@ -1,16 +1,46 @@
 use std::io::Write;
 
-#[cfg(feature = "simd")]
-use core::simd::Select;
-#[cfg(feature = "simd")]
-use core::simd::prelude::*;
-#[cfg(feature = "simd")]
-use core::simd::{Simd, u8x16};
-
 use crate::error::{BinaryError, Result};
 use crate::jid::{self, Jid, JidRef};
 use crate::node::{Node, NodeContent, NodeContentRef, NodeRef, NodeValue, ValueRef};
 use crate::token;
+
+/// Marks a byte no packed encoding accepts. `validate_hex`/`validate_nibble`
+/// gate every caller, so a hit means the caller skipped that check.
+const PACK_INVALID: u8 = 0xFF;
+
+/// ASCII to nibble, the inverse of the decoder's `HEX_PAIRS`. Index 0 maps to
+/// 15 because that is the pad an odd-length string writes as its second half.
+static HEX_ENC: [u8; 256] = {
+    let mut table = [PACK_INVALID; 256];
+    let mut c = b'0';
+    while c <= b'9' {
+        table[c as usize] = c - b'0';
+        c += 1;
+    }
+    let mut c = b'A';
+    while c <= b'F' {
+        table[c as usize] = 10 + (c - b'A');
+        c += 1;
+    }
+    table[0] = 15;
+    table
+};
+
+/// ASCII to nibble for `NIBBLE_8`: digits plus the two punctuation characters
+/// a phone number can carry.
+static NIBBLE_ENC: [u8; 256] = {
+    let mut table = [PACK_INVALID; 256];
+    let mut c = b'0';
+    while c <= b'9' {
+        table[c as usize] = c - b'0';
+        c += 1;
+    }
+    table[b'-' as usize] = 10;
+    table[b'.' as usize] = 11;
+    table[0] = 15;
+    table
+};
 
 pub trait ByteWriter {
     fn write_u8(&mut self, value: u8) -> Result<()>;
@@ -61,48 +91,6 @@ impl ByteWriter for VecByteWriter<'_> {
     #[inline]
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.buffer.extend_from_slice(bytes);
-        Ok(())
-    }
-}
-
-pub(crate) struct SliceByteWriter<'a> {
-    buffer: &'a mut [u8],
-    position: usize,
-}
-
-impl<'a> SliceByteWriter<'a> {
-    fn new(buffer: &'a mut [u8]) -> Self {
-        Self {
-            buffer,
-            position: 0,
-        }
-    }
-
-    #[inline]
-    fn bytes_written(&self) -> usize {
-        self.position
-    }
-}
-
-impl ByteWriter for SliceByteWriter<'_> {
-    #[inline]
-    fn write_u8(&mut self, value: u8) -> Result<()> {
-        if self.position >= self.buffer.len() {
-            return Err(BinaryError::UnexpectedEof);
-        }
-        self.buffer[self.position] = value;
-        self.position += 1;
-        Ok(())
-    }
-
-    #[inline]
-    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        let end = self.position + bytes.len();
-        if end > self.buffer.len() {
-            return Err(BinaryError::UnexpectedEof);
-        }
-        self.buffer[self.position..end].copy_from_slice(bytes);
-        self.position = end;
         Ok(())
     }
 }
@@ -188,7 +176,7 @@ impl EncodeNode for NodeRef<'_> {
     }
 
     fn encode_content<'a, W: ByteWriter>(&self, encoder: &mut Encoder<'a, W>) -> Result<()> {
-        if let Some(content) = self.content.as_deref() {
+        if let Some(content) = self.content.as_ref() {
             match content {
                 NodeContentRef::String(s) => encoder.write_string(s)?,
                 NodeContentRef::Bytes(b) => encoder.write_bytes_with_len(b)?,
@@ -204,27 +192,33 @@ impl EncodeNode for NodeRef<'_> {
     }
 }
 
+// u8 offsets keep StringHint small — the hint tape stores one per string —
+// and always fit: classify_string_hint only treats strings <= 48 bytes as
+// JID candidates. The tape is one hint per string of the whole node, so a
+// byte added here is a byte times every string in the payload: keep the
+// resolved server and derive everything derivable from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedJidMeta {
-    user_end: usize,
-    server_start: usize,
-    domain_type: u8,
+    user_end: u8,
     device: Option<u8>,
+    /// The resolved WhatsApp server. Only known servers qualify for JID
+    /// encoding: `JID_PAIR` writes `server.as_str()` so a string-valued
+    /// attribute (`.attr("to", "…@c.us")`) is spelled on the wire exactly as
+    /// the equivalent `Jid` would be, while any other `@`-bearing string
+    /// (such as an email address or handle) falls back to plain bytes so it
+    /// round-trips through `read_jid_pair` without failing on an unknown
+    /// server or losing `:N`/`_N` suffixes.
+    server: jid::Server,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct StrKey {
-    ptr: usize,
-    len: usize,
-}
-
-impl StrKey {
+impl ParsedJidMeta {
+    /// The AD_JID domain byte, from the resolved server rather than a second
+    /// stored copy of the same fact — `device` is `Some` only for the servers
+    /// [`server_supports_ad_jid`] accepts, which are exactly the ones
+    /// [`server_to_domain_type`] maps.
     #[inline]
-    fn from_str(s: &str) -> Self {
-        Self {
-            ptr: s.as_ptr() as usize,
-            len: s.len(),
-        }
+    fn domain_type(self) -> u8 {
+        server_to_domain_type(self.server)
     }
 }
 
@@ -239,51 +233,48 @@ enum StringHint {
     RawBytes,
 }
 
-#[derive(Debug)]
+/// Replay tape: sound only while plan and encode visit strings in the same
+/// (`write_node`) order — `write_string` debug-asserts each replayed hint to
+/// catch divergence. 32 inline keeps a typical stanza off the heap.
+#[derive(Debug, Default)]
 pub(crate) struct StringHintCache {
-    // Keys use (ptr, len) identity, so this cache is only valid while encoding
-    // the same immutable node/strings it was built from.
-    hints: Vec<(StrKey, StringHint)>,
-}
-
-impl Default for StringHintCache {
-    fn default() -> Self {
-        Self {
-            hints: Vec::with_capacity(32),
-        }
-    }
+    hints: smallvec::SmallVec<[StringHint; 32]>,
+    cursor: std::cell::Cell<usize>,
 }
 
 impl StringHintCache {
-    const MAX_HINT_ENTRIES: usize = 96;
-
+    /// Plan side: classify once and append to the tape.
     #[inline]
-    fn hint_for(&self, s: &str) -> Option<StringHint> {
-        let key = StrKey::from_str(s);
-        self.hints
-            .iter()
-            .find_map(|(cached_key, hint)| (*cached_key == key).then_some(*hint))
+    fn record(&mut self, s: &str) -> StringHint {
+        // Strings longer than PACKED_MAX (127) can't be protocol tokens
+        // (max 48), packed nibble/hex, or JIDs — skip classification.
+        let hint = if s.len() > token::PACKED_MAX as usize {
+            StringHint::RawBytes
+        } else {
+            classify_string_hint(s)
+        };
+        self.hints.push(hint);
+        hint
     }
 
+    /// Encode side: consume the next recorded hint.
     #[inline]
-    fn hint_or_insert(&mut self, s: &str) -> StringHint {
-        if s.len() > token::PACKED_MAX as usize {
-            return StringHint::RawBytes;
+    fn next(&self) -> Option<StringHint> {
+        let i = self.cursor.get();
+        let hint = self.hints.get(i).copied();
+        if hint.is_some() {
+            self.cursor.set(i + 1);
         }
-        let key = StrKey::from_str(s);
-        if let Some(existing) = self
-            .hints
-            .iter()
-            .find_map(|(cached_key, hint)| (*cached_key == key).then_some(*hint))
-        {
-            existing
-        } else {
-            let hint = classify_string_hint(s);
-            if self.hints.len() < Self::MAX_HINT_ENTRIES {
-                self.hints.push((key, hint));
-            }
-            hint
-        }
+        hint
+    }
+
+    /// The exact-marshal fns require this after encoding: a leftover hint
+    /// means plan and encode diverged, and the output can't be trusted.
+    /// (Reusing an exhausted tape for a second encode is merely slow, not
+    /// wrong — `next` returns None and `write_string` classifies inline.)
+    #[inline]
+    pub(crate) fn fully_consumed(&self) -> bool {
+        self.cursor.get() == self.hints.len()
     }
 }
 
@@ -295,59 +286,62 @@ pub(crate) struct MarshaledSizePlan {
 
 fn parse_jid_meta(input: &str) -> Option<ParsedJidMeta> {
     let sep_idx = input.find('@')?;
-    let server_start = sep_idx + 1;
-    let server = &input[server_start..];
+    let server = &input[sep_idx + 1..];
+    // Only known WhatsApp JID servers encode as JID tokens. Any other
+    // `@`-bearing string (email addresses, handles, unknown domains, or
+    // strings with a second `@`) falls back to raw bytes so the decoder
+    // accepts it and `:N`/`_N` substrings are not stripped.
+    let server_kind = jid::Server::parse_known(server)?;
     let user_combined = &input[..sep_idx];
 
-    let (user_agent, device) = if let Some(colon_idx) = user_combined.find(':') {
-        let device_part = &user_combined[colon_idx + 1..];
-        if let Ok(parsed_device) = device_part.parse::<u8>() {
-            (&user_combined[..colon_idx], Some(parsed_device))
-        } else {
-            (user_combined, None)
-        }
+    let (user_agent, device) = if let Some(colon_idx) = user_combined.find(':')
+        && let Ok(parsed_device) = user_combined[colon_idx + 1..].parse::<u8>()
+    {
+        (&user_combined[..colon_idx], Some(parsed_device))
     } else {
         (user_combined, None)
     };
 
-    let user_end = if let Some(underscore_idx) = user_agent.find('_') {
-        let agent_part = &user_agent[underscore_idx + 1..];
-        if agent_part.parse::<u8>().is_ok() {
-            underscore_idx
-        } else {
-            user_agent.len()
-        }
+    let mut user_end = if let Some(underscore_idx) = user_agent.find('_')
+        && user_agent[underscore_idx + 1..].parse::<u8>().is_ok()
+    {
+        underscore_idx
     } else {
         user_agent.len()
     };
 
-    let server_kind = jid::Server::try_from(server).ok();
-    let domain_type = match server_kind {
-        Some(jid::Server::Pn) => 0,
-        Some(jid::Server::Lid) => 1,
-        Some(jid::Server::Hosted) => 128,
-        Some(jid::Server::HostedLid) => 129,
-        _ => 0,
-    };
+    // A dotted agent is inert on the phone and hosted namespaces, so a parsed
+    // `Jid` drops it from the rendered form (`renders_agent`). Drop it here too,
+    // or the two public attribute paths address different users: `read_jid_pair`
+    // takes the user verbatim and never reads a `.2` back as an agent. `@lid`
+    // is excluded because a dot there is part of the user, and the servers that
+    // do render an agent keep it for the same reason -- it is theirs.
+    if matches!(
+        server_kind,
+        jid::Server::Pn | jid::Server::Hosted | jid::Server::HostedLid
+    ) && let Some(dot_idx) = user_agent[..user_end].rfind('.')
+        && user_agent[dot_idx + 1..user_end].parse::<u8>().is_ok()
+    {
+        user_end = dot_idx;
+    }
 
-    // Single source of truth: only servers whose `domain_type` the decoder
+    // Single source of truth: only servers whose domain byte the decoder
     // round-trips back can use AD_JID. For everyone else drop the device
     // and fall through to JID_PAIR (which preserves the server name).
-    let device = server_kind
-        .filter(|s| server_supports_ad_jid(*s))
-        .and(device);
+    let device = server_supports_ad_jid(server_kind)
+        .then_some(device)
+        .flatten();
 
     Some(ParsedJidMeta {
-        user_end,
-        server_start,
-        domain_type,
+        server: server_kind,
+        user_end: u8::try_from(user_end).ok()?,
         device,
     })
 }
 
 #[inline]
-fn split_jid_from_meta(input: &str, meta: ParsedJidMeta) -> (&str, &str) {
-    (&input[..meta.user_end], &input[meta.server_start..])
+fn split_jid_from_meta(input: &str, meta: ParsedJidMeta) -> (&str, &'static str) {
+    (&input[..meta.user_end as usize], meta.server.as_str())
 }
 
 /// Map a JID server string to the AD_JID domain_type byte.
@@ -358,11 +352,12 @@ fn split_jid_from_meta(input: &str, meta: ParsedJidMeta) -> (&str, &str) {
 ///   128 = hosted
 ///   129 = hosted.lid
 ///
-/// WARNING: This must stay in sync with the string-path mapping in
-/// `classify_string_hint` / `parse_jid_meta` and the inverse mapping in
-/// `decoder.rs read_ad_jid`. Writing `jid.agent` unconditionally here
-/// (instead of only as a fallback) was the root cause of a regression
-/// where LID group messages were silently rejected by the server (error 421).
+/// WARNING: This must stay in sync with the inverse mapping in
+/// `decoder.rs read_ad_jid`. The string path no longer keeps its own copy of
+/// this mapping — `ParsedJidMeta::domain_type` calls this. Writing `jid.agent`
+/// unconditionally here (instead of only as a fallback) was the root cause of a
+/// regression where LID group messages were silently rejected by the server
+/// (error 421).
 #[inline]
 fn server_to_domain_type(server: jid::Server) -> u8 {
     match server {
@@ -372,6 +367,23 @@ fn server_to_domain_type(server: jid::Server) -> u8 {
         jid::Server::HostedLid => 129,
         _ => 0,
     }
+}
+
+/// Whether this JID needs the dedicated `INTEROP_JID` token to survive the
+/// round-trip.
+///
+/// An interop JID carries an `integrator` that no other wire form has a field
+/// for: `JID_PAIR` writes only user and server, so encoding one that way silently
+/// drops it. WA Web has a matching branch (`WA/Wap.js`, the `JID_INTEROP` arm of
+/// its JID writer) and its decoder reads the field back, as does ours.
+///
+/// Restricted to a non-zero integrator on purpose. An interop JID without one
+/// loses nothing through `JID_PAIR`, and that is the form we have always sent —
+/// this fixes the case that was lossy without changing the bytes for the case
+/// that was not.
+#[inline]
+fn needs_interop_jid(server: jid::Server, integrator: u16) -> bool {
+    server == jid::Server::Interop && integrator != 0
 }
 
 /// AD_JID round-trips back to a server via `domain_type` only for the four
@@ -458,23 +470,25 @@ fn packed_encoded_size(value_len: usize) -> usize {
     2 + value_len.div_ceil(2)
 }
 
+// Statement order below matters: hints are recorded for replay, so strings
+// must be visited exactly as write_node emits them — tag, then each attr's
+// key then value, then content.
 fn node_encoded_size_with_cache(node: &Node, hints: &mut StringHintCache) -> usize {
     let content_len = usize::from(node.content.is_some());
     let list_len = 1 + (node.attrs.len() * 2) + content_len;
 
-    let attrs_size: usize = node
-        .attrs
-        .iter()
-        .map(|(k, v)| {
-            let value_size = match v {
-                NodeValue::String(s) => string_encoded_size_with_cache(s, hints),
-                NodeValue::Jid(jid) => owned_jid_encoded_size_with_cache(jid, hints),
-            };
-            string_encoded_size_with_cache(k, hints) + value_size
-        })
-        .sum();
+    let mut size =
+        list_start_encoded_size(list_len) + string_encoded_size_with_cache(&node.tag, hints);
 
-    let content_size = match &node.content {
+    for (k, v) in &node.attrs {
+        size += string_encoded_size_with_cache(k, hints);
+        size += match v {
+            NodeValue::String(s) => string_encoded_size_with_cache(s, hints),
+            NodeValue::Jid(jid) => owned_jid_encoded_size_with_cache(jid, hints),
+        };
+    }
+
+    size += match &node.content {
         Some(NodeContent::String(s)) => string_encoded_size_with_cache(s, hints),
         Some(NodeContent::Bytes(b)) => bytes_with_len_encoded_size(b.len()),
         Some(NodeContent::Nodes(nodes)) => {
@@ -486,30 +500,26 @@ fn node_encoded_size_with_cache(node: &Node, hints: &mut StringHintCache) -> usi
         }
         None => 0,
     };
-
-    list_start_encoded_size(list_len)
-        + string_encoded_size_with_cache(&node.tag, hints)
-        + attrs_size
-        + content_size
+    size
 }
 
+// Same statement-order constraint as node_encoded_size_with_cache.
 fn node_ref_encoded_size_with_cache(node: &NodeRef<'_>, hints: &mut StringHintCache) -> usize {
     let content_len = usize::from(node.content.is_some());
     let list_len = 1 + (node.attrs.len() * 2) + content_len;
 
-    let attrs_size: usize = node
-        .attrs
-        .iter()
-        .map(|(k, v)| {
-            let value_size = match v {
-                ValueRef::String(s) => string_encoded_size_with_cache(s, hints),
-                ValueRef::Jid(jid) => jid_ref_encoded_size_with_cache(jid, hints),
-            };
-            string_encoded_size_with_cache(k, hints) + value_size
-        })
-        .sum();
+    let mut size = list_start_encoded_size(list_len)
+        + string_encoded_size_with_cache(node.tag.as_ref(), hints);
 
-    let content_size = match node.content.as_deref() {
+    for (k, v) in node.attrs.iter() {
+        size += string_encoded_size_with_cache(k, hints);
+        size += match v {
+            ValueRef::String(s) => string_encoded_size_with_cache(s, hints),
+            ValueRef::Jid(jid) => jid_ref_encoded_size_with_cache(jid, hints),
+        };
+    }
+
+    size += match node.content.as_ref() {
         Some(NodeContentRef::String(s)) => string_encoded_size_with_cache(s, hints),
         Some(NodeContentRef::Bytes(b)) => bytes_with_len_encoded_size(b.len()),
         Some(NodeContentRef::Nodes(nodes)) => {
@@ -521,16 +531,12 @@ fn node_ref_encoded_size_with_cache(node: &NodeRef<'_>, hints: &mut StringHintCa
         }
         None => 0,
     };
-
-    list_start_encoded_size(list_len)
-        + string_encoded_size_with_cache(node.tag.as_ref(), hints)
-        + attrs_size
-        + content_size
+    size
 }
 
 #[inline]
 fn string_encoded_size_with_cache(s: &str, hints: &mut StringHintCache) -> usize {
-    let hint = hints.hint_or_insert(s);
+    let hint = hints.record(s);
     string_encoded_size_from_hint_with_cache(s, hint, hints)
 }
 
@@ -550,6 +556,20 @@ fn string_encoded_size_from_hint_with_cache(
     }
 }
 
+/// Size a JID user the way the writer emits it. A user containing `@` goes
+/// out as plain bytes (see `write_jid_user`), so record its tape slot here
+/// and charge the bytes-with-length size instead of the size `write_string`
+/// would classify it as, which is a nested JID.
+#[inline]
+fn jid_user_encoded_size_with_cache(user: &str, hints: &mut StringHintCache) -> usize {
+    if user.contains('@') {
+        let _ = hints.record(user);
+        bytes_with_len_encoded_size(user.len())
+    } else {
+        string_encoded_size_with_cache(user, hints)
+    }
+}
+
 #[inline]
 fn parsed_jid_encoded_size_with_cache(
     jid: &str,
@@ -558,43 +578,56 @@ fn parsed_jid_encoded_size_with_cache(
 ) -> usize {
     let (user, server) = split_jid_from_meta(jid, meta);
     if meta.device.is_some() {
-        3 + string_encoded_size_with_cache(user, hints)
+        3 + jid_user_encoded_size_with_cache(user, hints)
     } else {
         let user_size = if user.is_empty() {
             1
         } else {
-            string_encoded_size_with_cache(user, hints)
+            jid_user_encoded_size_with_cache(user, hints)
         };
         1 + user_size + string_encoded_size_with_cache(server, hints)
     }
 }
 
+/// Byte count for one encoded JID.
+///
+/// Must mirror `write_jid` branch for branch: the exact
+/// marshal sizes its output slice from this and then writes into it, so a plan
+/// that disagrees with the writer is not a bad estimate — it is an
+/// `UnexpectedEof` on a send. Both JID flavours route through here so the two
+/// cannot drift apart.
+#[inline]
+fn jid_encoded_size_with_cache(
+    user: &str,
+    server: jid::Server,
+    device: u16,
+    integrator: u16,
+    hints: &mut StringHintCache,
+) -> usize {
+    if needs_interop_jid(server, integrator) {
+        // token + user + u16 device + u16 integrator; no server, see
+        // `write_interop_jid`.
+        return 1 + jid_user_encoded_size_with_cache(user, hints) + 2 + 2;
+    }
+    if device > 0 && server_supports_ad_jid(server) {
+        return 3 + jid_user_encoded_size_with_cache(user, hints);
+    }
+    let user_size = if user.is_empty() {
+        1
+    } else {
+        jid_user_encoded_size_with_cache(user, hints)
+    };
+    1 + user_size + string_encoded_size_with_cache(server.as_str(), hints)
+}
+
 #[inline]
 fn owned_jid_encoded_size_with_cache(jid: &Jid, hints: &mut StringHintCache) -> usize {
-    if jid.device > 0 && server_supports_ad_jid(jid.server) {
-        3 + string_encoded_size_with_cache(&jid.user, hints)
-    } else {
-        let user_size = if jid.user.is_empty() {
-            1
-        } else {
-            string_encoded_size_with_cache(&jid.user, hints)
-        };
-        1 + user_size + string_encoded_size_with_cache(jid.server.as_str(), hints)
-    }
+    jid_encoded_size_with_cache(&jid.user, jid.server, jid.device, jid.integrator, hints)
 }
 
 #[inline]
 fn jid_ref_encoded_size_with_cache(jid: &JidRef<'_>, hints: &mut StringHintCache) -> usize {
-    if jid.device > 0 && server_supports_ad_jid(jid.server) {
-        3 + string_encoded_size_with_cache(&jid.user, hints)
-    } else {
-        let user_size = if jid.user.is_empty() {
-            1
-        } else {
-            string_encoded_size_with_cache(&jid.user, hints)
-        };
-        1 + user_size + string_encoded_size_with_cache(jid.server.as_str(), hints)
-    }
+    jid_encoded_size_with_cache(&jid.user, jid.server, jid.device, jid.integrator, hints)
 }
 
 #[inline]
@@ -630,39 +663,38 @@ impl<W: Write> Encoder<'static, IoByteWriter<W>> {
             writer: IoByteWriter::new(writer),
             string_hints: None,
         };
-        enc.write_u8(0)?;
+        enc.write_u8(crate::util::FORMAT_PLAIN)?;
         Ok(enc)
     }
 }
 
 impl<'v> Encoder<'static, VecByteWriter<'v>> {
     pub fn new_vec(buffer: &'v mut Vec<u8>) -> Result<Self> {
-        buffer.clear();
-        let mut enc = Self {
-            writer: VecByteWriter::new(buffer),
-            string_hints: None,
-        };
-        enc.write_u8(0)?;
-        Ok(enc)
+        Self::new_vec_with_hints(buffer, None)
     }
 }
 
-impl<'a> Encoder<'a, SliceByteWriter<'a>> {
-    pub(crate) fn new_slice(
-        buffer: &'a mut [u8],
+impl<'a, 'v> Encoder<'a, VecByteWriter<'v>> {
+    /// Append into `buffer`, replaying a plan's string hints.
+    ///
+    /// The exact-size marshallers reach for this rather than writing into a
+    /// pre-sized `&mut [u8]` so their output buffer can be reserved instead of
+    /// zero-filled: a `Vec` only ever grown by writes needs no initial value
+    /// for the bytes the encoder is about to overwrite, while a slice has to
+    /// be fully initialized before the encoder can borrow it. The exact-size
+    /// invariant is enforced the same way either side, by comparing the
+    /// written length against the plan.
+    pub(crate) fn new_vec_with_hints(
+        buffer: &'v mut Vec<u8>,
         string_hints: Option<&'a StringHintCache>,
     ) -> Result<Self> {
+        buffer.clear();
         let mut enc = Self {
-            writer: SliceByteWriter::new(buffer),
+            writer: VecByteWriter::new(buffer),
             string_hints,
         };
-        enc.write_u8(0)?;
+        enc.write_u8(crate::util::FORMAT_PLAIN)?;
         Ok(enc)
-    }
-
-    #[inline]
-    pub(crate) fn bytes_written(&self) -> usize {
-        self.writer.bytes_written()
     }
 }
 
@@ -716,8 +748,18 @@ impl<'a, W: ByteWriter> Encoder<'a, W> {
     #[inline(always)]
     pub fn write_string(&mut self, s: &str) -> Result<()> {
         if let Some(string_hints) = self.string_hints
-            && let Some(hint) = string_hints.hint_for(s)
+            && let Some(hint) = string_hints.next()
         {
+            debug_assert_eq!(
+                hint,
+                if s.len() > token::PACKED_MAX as usize {
+                    StringHint::RawBytes
+                } else {
+                    classify_string_hint(s)
+                },
+                "hint tape misaligned at {s:?}: plan and encode no longer \
+                 traverse strings in the same order"
+            );
             return self.write_string_with_hint(s, hint);
         }
         self.write_string_uncached(s)
@@ -753,20 +795,37 @@ impl<'a, W: ByteWriter> Encoder<'a, W> {
         Ok(())
     }
 
+    /// Write a JID user inside a JID token. `write_string` would classify a
+    /// user containing `@` as another JID and nest its token, which the
+    /// decoder rejects inside a JID, so those users go out as plain bytes.
+    /// Consume the recorded hint for the bypassed string so the tape stays
+    /// aligned with the sizing pass.
+    #[inline(always)]
+    fn write_jid_user(&mut self, user: &str) -> Result<()> {
+        if user.contains('@') {
+            if let Some(string_hints) = self.string_hints {
+                let _ = string_hints.next();
+            }
+            self.write_bytes_with_len(user.as_bytes())
+        } else {
+            self.write_string(user)
+        }
+    }
+
     #[inline(always)]
     fn write_jid_from_meta(&mut self, jid: &str, meta: ParsedJidMeta) -> Result<()> {
         let (user, server) = split_jid_from_meta(jid, meta);
         if let Some(device) = meta.device {
             self.write_u8(token::AD_JID)?;
-            self.write_u8(meta.domain_type)?;
+            self.write_u8(meta.domain_type())?;
             self.write_u8(device)?;
-            self.write_string(user)?;
+            self.write_jid_user(user)?;
         } else {
             self.write_u8(token::JID_PAIR)?;
             if user.is_empty() {
                 self.write_u8(token::LIST_EMPTY)?;
             } else {
-                self.write_string(user)?;
+                self.write_jid_user(user)?;
             }
             self.write_string(server)?;
         }
@@ -775,78 +834,67 @@ impl<'a, W: ByteWriter> Encoder<'a, W> {
 
     /// Write a JidRef directly without converting to string first.
     /// This avoids the allocation that would occur with `jid.to_string()`.
+    /// `INTEROP_JID`: token, user, `u16` device, `u16` integrator — and no server.
+    ///
+    /// Mirrors WA Web's outbound writer (`WA/Wap.js`, the `JID_INTEROP` arm):
+    /// `writeUint8(S), te(user), writeUint16(device), writeUint16(integrator)`.
+    ///
+    /// Its inbound decoder reads a fourth value after those — the server — and so
+    /// does ours. That asymmetry is deliberate here rather than a bug being
+    /// copied: the fourth read describes what the *server sends us*, not what it
+    /// accepts from us, and the writer above is what actually runs against the
+    /// real server. Emitting a server the server does not expect would not merely
+    /// mis-parse the JID: the extra token would be read as the next value in the
+    /// stanza, desynchronising everything after it.
+    ///
+    /// The consequence is that this output does not round-trip through our own
+    /// `read_interop_jid`. That is a property of the protocol's two directions,
+    /// not a defect to fix by making both ends agree locally.
+    fn write_interop_jid(&mut self, user: &str, device: u16, integrator: u16) -> Result<()> {
+        self.write_u8(token::INTEROP_JID)?;
+        self.write_jid_user(user)?;
+        self.write_u16_be(device)?;
+        self.write_u16_be(integrator)
+    }
+
     pub fn write_jid_ref(&mut self, jid: &JidRef<'_>) -> Result<()> {
-        if jid.device > 0 && server_supports_ad_jid(jid.server) {
-            // AD_JID format: domain_type, device, user
-            let device = u8::try_from(jid.device).map_err(|_| {
-                BinaryError::AttrParse(format!("AD_JID device id out of range: {}", jid.device))
-            })?;
-            self.write_u8(token::AD_JID)?;
-            self.write_u8(server_to_domain_type(jid.server))?;
-            self.write_u8(device)?;
-            self.write_string(&jid.user)?;
-        } else {
-            // JID_PAIR format: user, server
-            self.write_u8(token::JID_PAIR)?;
-            if jid.user.is_empty() {
-                self.write_u8(token::LIST_EMPTY)?;
-            } else {
-                self.write_string(&jid.user)?;
-            }
-            self.write_string(jid.server.as_str())?;
-        }
-        Ok(())
+        self.write_jid(&jid.user, jid.server, jid.device, jid.integrator)
     }
 
     /// Write an owned Jid directly without converting to string first.
-    /// This avoids the allocation that would occur with `jid.to_string()`.
     pub fn write_jid_owned(&mut self, jid: &Jid) -> Result<()> {
-        if jid.device > 0 && server_supports_ad_jid(jid.server) {
-            // AD_JID format: domain_type, device, user
-            let device = u8::try_from(jid.device).map_err(|_| {
-                BinaryError::AttrParse(format!("AD_JID device id out of range: {}", jid.device))
+        self.write_jid(&jid.user, jid.server, jid.device, jid.integrator)
+    }
+
+    #[inline(always)]
+    fn write_jid(
+        &mut self,
+        user: &str,
+        server: jid::Server,
+        device: u16,
+        integrator: u16,
+    ) -> Result<()> {
+        if needs_interop_jid(server, integrator) {
+            return self.write_interop_jid(user, device, integrator);
+        }
+        if device > 0 && server_supports_ad_jid(server) {
+            let wire_device = u8::try_from(device).map_err(|_| {
+                BinaryError::AttrParse(format!("AD_JID device id out of range: {device}"))
             })?;
             self.write_u8(token::AD_JID)?;
-            self.write_u8(server_to_domain_type(jid.server))?;
-            self.write_u8(device)?;
-            self.write_string(&jid.user)?;
+            self.write_u8(server_to_domain_type(server))?;
+            self.write_u8(wire_device)?;
+            self.write_jid_user(user)?;
         } else {
-            // JID_PAIR format: user, server
             self.write_u8(token::JID_PAIR)?;
-            if jid.user.is_empty() {
+            if user.is_empty() {
                 self.write_u8(token::LIST_EMPTY)?;
             } else {
-                self.write_string(&jid.user)?;
+                self.write_jid_user(user)?;
             }
-            self.write_string(jid.server.as_str())?;
+            self.write_string(server.as_str())?;
         }
         Ok(())
-    }
-
-    #[inline(always)]
-    fn pack_nibble(value: u8) -> u8 {
-        match value {
-            b'-' => 10,
-            b'.' => 11,
-            0 => 15,
-            c if c.is_ascii_digit() => c - b'0',
-            _ => panic!("Invalid char for nibble packing: {value}"),
-        }
-    }
-
-    #[inline(always)]
-    fn pack_hex(value: u8) -> u8 {
-        match value {
-            c if c.is_ascii_digit() => c - b'0',
-            c if (b'A'..=b'F').contains(&c) => 10 + (c - b'A'),
-            0 => 15,
-            _ => panic!("Invalid char for hex packing: {value}"),
-        }
-    }
-
-    #[inline(always)]
-    fn pack_byte_pair(packer: fn(u8) -> u8, part1: u8, part2: u8) -> u8 {
-        (packer(part1) << 4) | packer(part2)
     }
 
     fn write_packed_bytes(&mut self, value: &str, data_type: u8) -> Result<()> {
@@ -862,67 +910,49 @@ impl<'a, W: ByteWriter> Encoder<'a, W> {
         }
         self.write_u8(rounded_len)?;
 
-        #[allow(unused_mut)]
-        let mut input_bytes = value.as_bytes();
-
-        if data_type == token::NIBBLE_8 {
-            #[cfg(feature = "simd")]
-            {
-                const NIBBLE_LOOKUP: [u8; 16] =
-                    [10, 11, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255, 255, 255];
-                let lookup = Simd::from_array(NIBBLE_LOOKUP);
-                let nibble_base = Simd::splat(b'-');
-
-                while input_bytes.len() >= 16 {
-                    let (chunk, rest) = input_bytes.split_at(16);
-                    let input = u8x16::from_slice(chunk);
-                    let indices = input.saturating_sub(nibble_base);
-                    let nibbles = lookup.swizzle_dyn(indices);
-
-                    let (evens, odds) = nibbles.deinterleave(nibbles.rotate_elements_left::<1>());
-                    let packed: Simd<u8, 16> = (evens << Simd::splat(4)) | odds;
-                    let packed_bytes = packed.to_array();
-                    self.write_raw_bytes(&packed_bytes[..8])?;
-
-                    input_bytes = rest;
-                }
-            }
-
-            let mut bytes_iter = input_bytes.iter().copied();
-            while let Some(part1) = bytes_iter.next() {
-                let part2 = bytes_iter.next().unwrap_or(0);
-                self.write_u8(Self::pack_byte_pair(Self::pack_nibble, part1, part2))?;
-            }
+        let input_bytes = value.as_bytes();
+        let table = if data_type == token::NIBBLE_8 {
+            &NIBBLE_ENC
         } else {
-            #[cfg(feature = "simd")]
-            {
-                let ascii_0 = Simd::splat(b'0');
-                let ascii_a = Simd::splat(b'A');
-                let ten = Simd::splat(10);
+            &HEX_ENC
+        };
 
-                while input_bytes.len() >= 16 {
-                    let (chunk, rest) = input_bytes.split_at(16);
-                    let input = u8x16::from_slice(chunk);
+        // Whole pairs first, so the common even-length case carries no
+        // per-iteration "is there a second half" branch. `PACKED_MAX` is 127,
+        // so the buffer covers any string that reaches here.
+        let mut packed = [0u8; 64];
+        let (pairs, tail) = input_bytes.as_chunks::<2>();
 
-                    let digit_vals = input - ascii_0;
-                    let letter_vals = input - ascii_a + ten;
-                    let is_letter = input.simd_ge(ascii_a);
-                    let nibbles = is_letter.select(letter_vals, digit_vals);
+        // The validity test is an OR accumulator checked once below, not a
+        // branch per pair. Legal table entries are 0..=15 and `PACK_INVALID`
+        // is 0xFF, so a set high nibble in `seen` means some character was
+        // rejected. Keeping the branch out is what lets LLVM unroll this.
+        let mut seen = 0u8;
+        for (slot, pair) in packed.iter_mut().zip(pairs) {
+            let hi = table[pair[0] as usize];
+            let lo = table[pair[1] as usize];
+            seen |= hi | lo;
+            *slot = (hi << 4) | lo;
+        }
 
-                    let (evens, odds) = nibbles.deinterleave(nibbles.rotate_elements_left::<1>());
-                    let packed: Simd<u8, 16> = (evens << Simd::splat(4)) | odds;
-                    let packed_bytes = packed.to_array();
-                    self.write_raw_bytes(&packed_bytes[..8])?;
+        // Odd length: the low nibble is the 0 pad, which both tables map to 15.
+        let odd = if let [last] = tail {
+            let hi = table[*last as usize];
+            let lo = table[0];
+            seen |= hi | lo;
+            Some((hi << 4) | lo)
+        } else {
+            None
+        };
 
-                    input_bytes = rest;
-                }
-            }
+        // Checked before anything reaches the writer. `validate_hex` and
+        // `validate_nibble` gate every caller, so this is the same unreachable
+        // case the `match` ladders this replaced used to panic on.
+        assert!(seen & 0xF0 == 0, "invalid char for packing");
 
-            let mut bytes_iter = input_bytes.iter().copied();
-            while let Some(part1) = bytes_iter.next() {
-                let part2 = bytes_iter.next().unwrap_or(0);
-                self.write_u8(Self::pack_byte_pair(Self::pack_hex, part1, part2))?;
-            }
+        self.write_raw_bytes(&packed[..pairs.len()])?;
+        if let Some(byte) = odd {
+            self.write_u8(byte)?;
         }
         Ok(())
     }
@@ -962,7 +992,162 @@ mod tests {
     use crate::node::Attrs;
     use std::io::Cursor;
 
-    type TestResult = crate::error::Result<()>;
+    type TestResult = Result<()>;
+
+    /// The `match` ladders `HEX_ENC`/`NIBBLE_ENC` replaced, kept here as the
+    /// specification they are checked against. `None` is the case the old code
+    /// panicked on and the tables mark with `PACK_INVALID`.
+    fn reference_hex(value: u8) -> Option<u8> {
+        match value {
+            c if c.is_ascii_digit() => Some(c - b'0'),
+            c if (b'A'..=b'F').contains(&c) => Some(10 + (c - b'A')),
+            0 => Some(15),
+            _ => None,
+        }
+    }
+
+    fn reference_nibble(value: u8) -> Option<u8> {
+        match value {
+            b'-' => Some(10),
+            b'.' => Some(11),
+            0 => Some(15),
+            c if c.is_ascii_digit() => Some(c - b'0'),
+            _ => None,
+        }
+    }
+
+    /// Exhaustive over the byte domain, so the tables cannot drift from the
+    /// ladders they were derived from: same accepted set, same nibble for
+    /// every accepted byte, same rejected set.
+    #[test]
+    fn encode_tables_match_the_ladders_they_replaced() {
+        for byte in 0u8..=255 {
+            let i = byte as usize;
+            assert_eq!(
+                reference_hex(byte),
+                (HEX_ENC[i] != PACK_INVALID).then_some(HEX_ENC[i]),
+                "hex table disagrees at {byte:#04x}"
+            );
+            assert_eq!(
+                reference_nibble(byte),
+                (NIBBLE_ENC[i] != PACK_INVALID).then_some(NIBBLE_ENC[i]),
+                "nibble table disagrees at {byte:#04x}"
+            );
+        }
+    }
+
+    /// The hint tape holds one `StringHint` per string in the payload, so its
+    /// width is multiplied by every tag, attribute key, attribute value and
+    /// string content of the node: a 2048-child stanza records ~12k hints, and
+    /// one byte added here is 16 KiB of peak allocation once the `SmallVec`
+    /// rounds up. Adding a field that duplicates something already derivable
+    /// (the AD_JID domain byte, from the resolved server) cost exactly that
+    /// before it was derived instead. Pinned so the next field has to justify
+    /// itself. Budget: at most five bytes per string on the tape, so a
+    /// repack that shrinks an entry is fine and only growth fails.
+    /// Rebaseline per
+    /// [layout asserts](../../../agent_docs/testing.md).
+    #[test]
+    fn the_hint_tape_stays_five_bytes_wide() {
+        assert!(
+            size_of::<StringHint>() <= 5,
+            "StringHint got wider than 5 B (now {} B); the tape is one per string, so this is \
+             peak memory times every string in the payload",
+            size_of::<StringHint>()
+        );
+        assert!(
+            size_of::<ParsedJidMeta>() <= 5,
+            "ParsedJidMeta got wider than 5 B (now {} B)",
+            size_of::<ParsedJidMeta>()
+        );
+    }
+
+    /// The legacy spelling must not reach the wire by any encoding path, not
+    /// just the message send. `write_jid_owned`/`write_jid_ref` write
+    /// `server.as_str()` for a JID_PAIR with no guard, and `c.us` is not in the
+    /// token dictionary (`s.whatsapp.net` is), so emitting it would put a raw
+    /// string on the wire where WA Web sends a token -- and a server spelling
+    /// WA Web never sends at all, since its whole JID layer (`WAJids`) knows
+    /// only `s.whatsapp.net`. There is no guard because there is nothing left
+    /// to guard against: no `Server` renders it. This holds the bytes to that.
+    #[test]
+    fn the_legacy_spelling_never_reaches_the_wire() -> TestResult {
+        use crate::jid::{Jid, parse_jid_ref};
+
+        fn encode(jid: &Jid) -> Result<Vec<u8>> {
+            let mut buffer = Vec::new();
+            let mut encoder = Encoder::new(Cursor::new(&mut buffer))?;
+            encoder.write_jid_owned(jid)?;
+            Ok(buffer)
+        }
+
+        for (raw, modern) in [
+            ("5511999998888@c.us", "5511999998888@s.whatsapp.net"),
+            // AD_JID form: same domain byte, so the bytes match there too.
+            ("5511999998888:3@c.us", "5511999998888:3@s.whatsapp.net"),
+            // A dotted agent is inert on a phone user and encodes nothing.
+            ("5511999998888.2@c.us", "5511999998888@s.whatsapp.net"),
+        ] {
+            let legacy: Jid = raw.parse().unwrap();
+            let modern: Jid = modern.parse().unwrap();
+            let bytes = encode(&legacy)?;
+            assert_eq!(bytes, encode(&modern)?, "{raw} must encode as {modern}");
+            assert!(
+                !bytes.windows(4).any(|w| w == b"c.us"),
+                "{raw} put the legacy spelling on the wire: {bytes:?}"
+            );
+
+            // The string path: a caller that hands a JID as a node attribute
+            // (`.attr("to", "…@c.us")`) never builds a `Jid`, and the JID_PAIR
+            // branch there writes the server substring straight out of the
+            // input.
+            let mut buffer = Vec::new();
+            let mut encoder = Encoder::new(Cursor::new(&mut buffer))?;
+            encoder.write_string(raw)?;
+            assert!(
+                !buffer.windows(4).any(|w| w == b"c.us"),
+                "the string path leaked the legacy spelling of {raw}: {buffer:?}"
+            );
+
+            // A dotted agent in a string attribute must drop out the same way
+            // it does for a parsed `Jid`, or the two public paths address
+            // different users: `read_jid_pair` reads the user verbatim and
+            // never parses a `.2` back into an agent.
+            let dotted = format!("{}.2@c.us", legacy.user);
+            let mut buffer = Vec::new();
+            let mut encoder = Encoder::new(Cursor::new(&mut buffer))?;
+            encoder.write_string(&dotted)?;
+            assert_eq!(
+                buffer,
+                encode(&modern.to_non_ad())?,
+                "{dotted} must encode as the bare user, like the parsed Jid does"
+            );
+
+            // Plan and write must agree on the canonical spelling too: the
+            // exact marshal sizes its buffer from the estimator and then writes
+            // into it, so a mismatch is an `UnexpectedEof`, not a loose bound.
+            let node = NodeBuilder::new("message").attr("to", raw).build();
+            let exact = crate::marshal::marshal_exact(&node)?;
+            assert_eq!(
+                exact,
+                crate::marshal::marshal(&node)?,
+                "plan and writer disagree for {raw}"
+            );
+            assert!(
+                !exact.windows(4).any(|w| w == b"c.us"),
+                "a string-valued attribute leaked the legacy spelling of {raw}"
+            );
+
+            // The borrowed writer is a separate copy of the same branch.
+            let rendered = legacy.to_string();
+            let borrowed = parse_jid_ref(&rendered).unwrap();
+            let mut buffer = Vec::new();
+            let mut encoder = Encoder::new(Cursor::new(&mut buffer))?;
+            encoder.write_jid_ref(&borrowed)?;
+            assert_eq!(buffer, bytes);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_encode_node() -> TestResult {
@@ -1659,6 +1844,38 @@ mod tests {
         Ok(())
     }
 
+    /// The AD form spends a single byte on the device, so a PN/LID device past
+    /// 255 has nowhere to go and the encoder says so instead of truncating it
+    /// into a different device. Interop carries its own `u16` device field and
+    /// is unaffected, which is why the limit cannot live on `Jid` itself.
+    #[test]
+    fn ad_jid_device_is_one_byte_wide_unlike_interop() -> TestResult {
+        let encode = |jid: Jid| -> Result<()> {
+            let node = NodeBuilder::new("msg").attr("from", jid).build();
+            let mut buffer = Vec::new();
+            let mut encoder = Encoder::new(Cursor::new(&mut buffer))?;
+            encoder.write_node(&node)
+        };
+
+        encode(Jid::pn_device("5511987650001", 255)).expect("255 is the widest AD device");
+        let err = encode(Jid::pn_device("5511987650001", 256))
+            .expect_err("256 does not fit the AD device byte");
+        assert!(
+            err.to_string().contains("out of range"),
+            "the error must name the device, got {err}"
+        );
+
+        let interop = Jid {
+            user: "5511987650001".into(),
+            server: jid::Server::Interop,
+            agent: 0,
+            device: 65535,
+            integrator: 7,
+        };
+        encode(interop).expect("interop spends a full u16 on the device");
+        Ok(())
+    }
+
     /// Same invariant as above but exercised through the typed
     /// `NodeValue::Jid` path (write_jid_owned + size estimators), which
     /// previously ignored the server check and emitted AD_JID for any
@@ -1702,6 +1919,286 @@ mod tests {
             assert_eq!(
                 from.user, jid.user,
                 "round-trip lost the user for typed {value}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A `Jid` user may itself contain `@`. Passing it through `write_string`
+    /// would classify it as another JID and emit a nested JID token after the
+    /// outer JID token, which the decoder now rejects inside a JID. These
+    /// users must go out as plain bytes in both the JID_PAIR and AD_JID forms
+    /// and round-trip back to the same user and server.
+    #[test]
+    fn jid_user_containing_at_sign_round_trips() -> TestResult {
+        use crate::decoder::Decoder;
+        use crate::marshal::{marshal, marshal_exact, marshal_ref_exact};
+
+        const AT_USER: &str = "a@s.whatsapp.net";
+
+        let cases = [
+            Jid::new(AT_USER, jid::Server::Pn),
+            Jid::pn_device(AT_USER, 3),
+        ];
+        for jid in cases {
+            let node = NodeBuilder::new("msg")
+                .attr("jid", jid.clone())
+                .attr("after", "12345")
+                .build();
+            let bytes = marshal(&node)?;
+            assert_eq!(
+                marshal_exact(&node)?,
+                bytes,
+                "exact marshal must agree with marshal for {jid}"
+            );
+            let node_ref = node.as_node_ref();
+            assert_eq!(
+                marshal_ref_exact(&node_ref)?,
+                bytes,
+                "exact ref marshal must agree with marshal for {jid}"
+            );
+
+            let mut plain_user = vec![token::BINARY_8, AT_USER.len() as u8];
+            plain_user.extend_from_slice(AT_USER.as_bytes());
+            assert!(
+                bytes
+                    .windows(plain_user.len())
+                    .any(|w| w == plain_user.as_slice()),
+                "user with @ must be written as plain bytes for {jid}: {bytes:?}"
+            );
+
+            let decoded = Decoder::new(&bytes[1..]).read_node_ref()?.to_owned();
+            let decoded_jid = decoded
+                .attrs()
+                .optional_jid("jid")
+                .expect("jid attr must decode");
+            assert_eq!(decoded_jid.user, jid.user, "round-trip user for {jid}");
+            assert_eq!(
+                decoded_jid.server, jid.server,
+                "round-trip server for {jid}"
+            );
+            assert_eq!(
+                decoded_jid.device, jid.device,
+                "round-trip device for {jid}"
+            );
+            assert_eq!(
+                decoded
+                    .attrs
+                    .get("after")
+                    .map(ToString::to_string)
+                    .as_deref(),
+                Some("12345"),
+                "attr after an @ user must stay aligned for {jid}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A string with a second `@` is not a JID: its server part would be
+    /// classified and nested inside the JID token, which the decoder rejects.
+    /// The whole string must go out as plain bytes and read back unchanged.
+    #[test]
+    fn multi_at_sign_string_is_written_as_plain_bytes() -> TestResult {
+        use crate::decoder::Decoder;
+        use crate::marshal::{marshal, marshal_exact, marshal_ref_exact};
+
+        const MULTI_AT: &str = "a@b@s.whatsapp.net";
+
+        let node = NodeBuilder::new("msg")
+            .attr("jid", MULTI_AT)
+            .attr("after", "12345")
+            .build();
+        let bytes = marshal(&node)?;
+        assert_eq!(marshal_exact(&node)?, bytes, "exact marshal must agree");
+        let node_ref = node.as_node_ref();
+        assert_eq!(
+            marshal_ref_exact(&node_ref)?,
+            bytes,
+            "exact ref marshal must agree"
+        );
+
+        let mut plain = vec![token::BINARY_8, MULTI_AT.len() as u8];
+        plain.extend_from_slice(MULTI_AT.as_bytes());
+        assert!(
+            bytes.windows(plain.len()).any(|w| w == plain.as_slice()),
+            "multi-@ string must be written as plain bytes: {bytes:?}"
+        );
+
+        let decoded = Decoder::new(&bytes[1..]).read_node_ref()?.to_owned();
+        assert_eq!(
+            decoded.attrs.get("jid").map(ToString::to_string).as_deref(),
+            Some(MULTI_AT),
+            "multi-@ string must read back unchanged"
+        );
+        assert_eq!(
+            decoded
+                .attrs
+                .get("after")
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("12345"),
+            "attr after a multi-@ string must stay aligned"
+        );
+        Ok(())
+    }
+
+    /// INTEROP_JID has the same nested-token hazard for its user. The
+    /// outbound form carries no trailing server (see `write_interop_jid`), so
+    /// this is asserted on the bytes and on exact-marshal agreement rather
+    /// than by a local decode round-trip, mirroring
+    /// `interop_jid_carries_its_integrator_onto_the_wire`.
+    #[test]
+    fn interop_jid_user_containing_at_sign_is_written_as_plain_bytes() -> TestResult {
+        use crate::marshal::{marshal, marshal_exact, marshal_ref_exact};
+
+        const AT_USER: &str = "a@s.whatsapp.net";
+        let jid = Jid {
+            user: AT_USER.into(),
+            server: jid::Server::Interop,
+            agent: 0,
+            device: 7,
+            integrator: 300,
+        };
+        let node = NodeBuilder::new("msg")
+            .attr("jid", jid)
+            .attr("after", "12345")
+            .build();
+        let bytes = marshal(&node)?;
+        assert_eq!(marshal_exact(&node)?, bytes);
+        let node_ref = node.as_node_ref();
+        assert_eq!(marshal_ref_exact(&node_ref)?, bytes);
+
+        let pos = bytes
+            .iter()
+            .position(|&b| b == token::INTEROP_JID)
+            .expect("INTEROP_JID token must be present");
+        let mut expected = vec![token::BINARY_8, AT_USER.len() as u8];
+        expected.extend_from_slice(AT_USER.as_bytes());
+        expected.extend_from_slice(&7u16.to_be_bytes());
+        expected.extend_from_slice(&300u16.to_be_bytes());
+        assert_eq!(
+            &bytes[pos + 1..pos + 1 + expected.len()],
+            expected.as_slice(),
+            "interop user with @ must be plain bytes followed by device and integrator"
+        );
+        Ok(())
+    }
+
+    /// Control for the @-user path. An ordinary numeric user keeps its
+    /// existing compact packed encoding in every JID form instead of
+    /// switching to plain bytes.
+    #[test]
+    fn ordinary_jid_user_keeps_compact_encoding() -> TestResult {
+        use crate::decoder::Decoder;
+        use crate::marshal::{marshal, marshal_exact};
+
+        let interop = Jid {
+            user: "12345".into(),
+            server: jid::Server::Interop,
+            agent: 0,
+            device: 7,
+            integrator: 300,
+        };
+        for (jid, tag, extra) in [
+            (Jid::pn("12345"), token::JID_PAIR, 0),
+            (Jid::pn_device("12345", 3), token::AD_JID, 2),
+            (interop, token::INTEROP_JID, 0),
+        ] {
+            let node = NodeBuilder::new("msg").attr("jid", jid.clone()).build();
+            let bytes = marshal(&node)?;
+            assert_eq!(marshal_exact(&node)?, bytes, "exact marshal for {jid}");
+
+            let pos = bytes
+                .iter()
+                .position(|&b| b == tag)
+                .expect("JID token must be present");
+            assert_eq!(
+                bytes[pos + 1 + extra],
+                token::NIBBLE_8,
+                "ordinary user must stay nibble-packed for {jid}"
+            );
+
+            if tag != token::INTEROP_JID {
+                let decoded = Decoder::new(&bytes[1..]).read_node_ref()?.to_owned();
+                let decoded_jid = decoded
+                    .attrs()
+                    .optional_jid("jid")
+                    .expect("jid attr must decode");
+                assert_eq!(decoded_jid.user, jid.user, "round-trip user for {jid}");
+                assert_eq!(
+                    decoded_jid.server, jid.server,
+                    "round-trip server for {jid}"
+                );
+                assert_eq!(
+                    decoded_jid.device, jid.device,
+                    "round-trip device for {jid}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-JID strings containing `@` whose suffix is not a known WhatsApp JID
+    /// server (emails, handles, theme ids, etc.) must be written as plain bytes
+    /// rather than `JID_PAIR`. Emitting `JID_PAIR` causes `read_jid_pair` to
+    /// reject the stanza with an unknown-server error and strips `:N`/`_N`
+    /// suffixes before `@`.
+    #[test]
+    fn unknown_server_at_strings_are_written_as_plain_bytes_and_round_trip() -> TestResult {
+        use crate::marshal::{
+            marshal, marshal_exact, marshal_ref_exact, marshal_shallow, unmarshal_packed_ref,
+        };
+
+        let cases = [
+            "alice@example.com",
+            "@alice",
+            "foo@",
+            "Royal-Blue@Tonal",
+            "user:2@example.com",
+            "item_1@shop.co",
+            "host.3@example.com",
+        ];
+
+        for value in cases {
+            let node = NodeBuilder::new("msg")
+                .attr("email", value)
+                .attr("after", "12345")
+                .build();
+            let bytes = marshal(&node)?;
+            assert_eq!(marshal_exact(&node)?, bytes, "exact marshal for {value:?}");
+            let node_ref = node.as_node_ref();
+            assert_eq!(
+                marshal_ref_exact(&node_ref)?,
+                bytes,
+                "exact ref marshal for {value:?}"
+            );
+            assert_eq!(
+                marshal_shallow(&node)?,
+                bytes,
+                "shallow marshal for {value:?}"
+            );
+
+            assert!(
+                !bytes.contains(&token::JID_PAIR) && !bytes.contains(&token::AD_JID),
+                "non-JID string {value:?} must not emit JID tokens: {bytes:?}"
+            );
+            let mut plain = vec![token::BINARY_8, value.len() as u8];
+            plain.extend_from_slice(value.as_bytes());
+            assert!(
+                bytes.windows(plain.len()).any(|w| w == plain.as_slice()),
+                "non-JID string {value:?} must be written as plain BINARY_8 bytes: {bytes:?}"
+            );
+
+            let decoded = unmarshal_packed_ref(&bytes)?.to_owned();
+            assert_eq!(
+                decoded.attrs.get("email"),
+                Some(&NodeValue::String(value.into())),
+                "non-JID string {value:?} must round-trip unchanged as a string"
+            );
+            assert_eq!(
+                decoded.attrs.get("after"),
+                Some(&NodeValue::String("12345".into())),
+                "following attribute must remain aligned for {value:?}"
             );
         }
         Ok(())

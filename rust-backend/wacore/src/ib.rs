@@ -2,10 +2,7 @@
 //!
 //! Wire format: `<ib><unified_session id="..."/></ib>`
 
-use crate::protocol::ProtocolNode;
-use anyhow::Result;
-use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{Node, NodeRef};
+use crate::protocol::{ProtocolNodeError, ProtocolNodeErrorFactory};
 
 /// Unified session telemetry node.
 ///
@@ -24,14 +21,22 @@ impl UnifiedSession {
 
     /// Calculate session ID from server time offset.
     pub fn calculate_id(server_time_offset_ms: i64) -> String {
+        Self::calculate_id_at(server_time_offset_ms, crate::time::now_millis())
+    }
+
+    pub fn calculate_id_at(server_time_offset_ms: i64, now: i64) -> String {
         const DAY_MS: i64 = 24 * 60 * 60 * 1000;
         const WEEK_MS: i64 = 7 * DAY_MS;
         const OFFSET_MS: i64 = 3 * DAY_MS;
-
-        let now = crate::time::now_millis();
-        let adjusted_now = now + server_time_offset_ms;
-        let id = (adjusted_now + OFFSET_MS) % WEEK_MS;
-        id.to_string()
+        match now
+            .checked_add(server_time_offset_ms)
+            .and_then(|time| time.checked_add(OFFSET_MS))
+        {
+            Some(time) => (time % WEEK_MS).to_string(),
+            None => ((i128::from(now) + i128::from(server_time_offset_ms) + i128::from(OFFSET_MS))
+                % i128::from(WEEK_MS))
+            .to_string(),
+        }
     }
 
     pub fn from_offset(server_time_offset_ms: i64) -> Self {
@@ -40,21 +45,16 @@ impl UnifiedSession {
 }
 
 /// IB stanza content types.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "ib", error = "IbParseError")]
 pub enum IbContent {
+    #[child(name = "unified_session")]
     UnifiedSession(UnifiedSession),
 }
 
-impl IbContent {
-    pub fn into_node(self) -> Node {
-        match self {
-            IbContent::UnifiedSession(us) => us.into_node(),
-        }
-    }
-}
-
 /// IB (Information Broadcast) stanza container.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(transparent, error = "IbParseError")]
 pub struct IbStanza {
     pub content: IbContent,
 }
@@ -67,39 +67,45 @@ impl IbStanza {
     }
 }
 
-impl ProtocolNode for IbStanza {
-    fn tag(&self) -> &'static str {
-        "ib"
-    }
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum IbParseError {
+    #[error("{0}")]
+    Node(#[from] ProtocolNodeError),
+    #[error("unknown or missing <ib> content")]
+    MissingContent,
+}
 
-    fn into_node(self) -> Node {
-        NodeBuilder::new("ib")
-            .children([self.content.into_node()])
-            .build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self> {
-        if node.tag != "ib" {
-            return Err(anyhow::anyhow!("expected <ib>, got <{}>", node.tag));
+impl ProtocolNodeErrorFactory for IbParseError {
+    fn from_node_error(_tag: &'static str, error: ProtocolNodeError) -> Self {
+        match error {
+            ProtocolNodeError::MissingChild { tag: "ib" } => Self::MissingContent,
+            other => Self::Node(other),
         }
-
-        if let Some(children) = node.children() {
-            for child in children {
-                if child.tag == "unified_session" {
-                    return Ok(Self::unified_session(UnifiedSession::try_from_node_ref(
-                        child,
-                    )?));
-                }
-            }
-        }
-
-        Err(anyhow::anyhow!("unknown or missing <ib> content"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ProtocolNode;
+    use wacore_binary::builder::NodeBuilder;
+
+    #[test]
+    fn ib_parser_reports_missing_or_invalid_content() {
+        let empty = NodeBuilder::new("ib").build();
+        assert!(matches!(
+            IbStanza::try_from_node(&empty),
+            Err(IbParseError::MissingContent)
+        ));
+        let invalid = NodeBuilder::new("ib")
+            .children([NodeBuilder::new("unified_session").build()])
+            .build();
+        assert!(matches!(
+            IbStanza::try_from_node(&invalid),
+            Err(IbParseError::Node(ProtocolNodeError::Binary(_)))
+        ));
+    }
 
     #[test]
     fn test_unified_session_into_node() {

@@ -1,10 +1,16 @@
 use crate::client::Client;
 use crate::types::message::MessageInfo;
-use anyhow::Result;
 use std::sync::Arc;
 use wacore_binary::Node;
 
-/// Trait for handling custom encrypted message types.
+/// Handle custom encrypted payload types registered through the client/bot builder.
+///
+/// Handlers are best-effort application work in detached runtime tasks.
+/// Shutdown does not join or cancel them. An error is logged; it does not
+/// trigger a built-in retry, nack or transport ack. For a custom-only envelope,
+/// the handler owns the response. Mixed envelopes may still be acknowledged
+/// by the built-in payload path. This is not an inbound durability hook and
+/// completion is not part of the plugin host's tracked-task drain.
 ///
 /// Mirrors the wasm-portability convention of the sibling extension points
 /// (EventHandler, SendContextResolver): the `MaybeSendSync` supertrait keeps the
@@ -23,8 +29,13 @@ pub trait EncHandler: wacore::sync_marker::MaybeSendSync {
     ///
     /// # Returns
     /// * `Ok(())` if the message was handled successfully
-    /// * `Err(anyhow::Error)` if handling failed
-    async fn handle(&self, client: Arc<Client>, enc_node: &Node, info: &MessageInfo) -> Result<()>;
+    /// * `Err(...)` if handling failed
+    async fn handle(
+        &self,
+        client: Arc<Client>,
+        enc_node: &Node,
+        info: &MessageInfo,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 }
 
 #[cfg(test)]
@@ -32,7 +43,6 @@ mod tests {
     use super::*;
     use crate::TokioRuntime;
     use crate::types::message::MessageInfo;
-    use anyhow::Result;
     use async_lock::Mutex;
     use std::sync::Arc;
     use wacore_binary::Node;
@@ -55,10 +65,10 @@ mod tests {
     impl EncHandler for MockEncHandler {
         async fn handle(
             &self,
-            _client: Arc<crate::client::Client>,
+            _client: Arc<Client>,
             enc_node: &Node,
             _info: &MessageInfo,
-        ) -> Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let enc_type = enc_node
                 .attrs()
                 .optional_string("type")
@@ -96,7 +106,7 @@ mod tests {
         assert!(
             bot.client()
                 .custom_enc_handlers
-                .get()
+                .as_ref()
                 .unwrap()
                 .contains_key("frskmsg")
         );
@@ -127,7 +137,7 @@ mod tests {
 
         // Verify both handlers were registered
         let client = bot.client();
-        let handlers = client.custom_enc_handlers.get().unwrap();
+        let handlers = client.custom_enc_handlers.as_ref().unwrap();
         assert!(handlers.contains_key("frskmsg"));
         assert!(handlers.contains_key("customtype"));
         assert_eq!(handlers.len(), 2);
@@ -151,7 +161,7 @@ mod tests {
             .await
             .expect("Failed to build bot");
 
-        // Verify no custom handlers are registered (the map is set, just empty)
-        assert_eq!(bot.client().custom_enc_handlers.get().unwrap().len(), 0);
+        // Keep the hot-path map unallocated when no extension uses it.
+        assert!(bot.client().custom_enc_handlers.as_ref().is_none());
     }
 }

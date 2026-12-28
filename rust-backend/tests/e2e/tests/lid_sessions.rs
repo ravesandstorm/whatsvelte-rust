@@ -10,8 +10,12 @@
 //! - LID sessions survive reconnect (DB reload)
 //! - No UndecryptableMessage events during normal messaging
 //! - Multiple sequential sends don't regress to PN sessions
+//!
+//! The undecryptable checks are barriers rather than windows: every peer here
+//! is a 1:1 chat, so one lane orders the message each check drains to against
+//! anything that failed to decrypt before it. See `assert_no_event_before`.
 
-use e2e_tests::{TestClient, send_and_expect_text};
+use e2e_tests::{TestClient, peer_session_addr, scan_sessions, send_and_expect_text, text_msg};
 use log::info;
 use wacore::store::traits::SignalStore;
 use wacore::types::events::Event;
@@ -28,26 +32,6 @@ fn mask_addr(addr: &str) -> String {
     } else {
         addr.to_string()
     }
-}
-
-/// Scan backend for sessions matching a user across device IDs 0..=99.
-async fn scan_sessions(
-    backend: &dyn SignalStore,
-    user: &str,
-    server: &str,
-) -> anyhow::Result<Vec<String>> {
-    let mut results = Vec::new();
-    for device_id in 0..=99u16 {
-        let addr = if device_id == 0 {
-            format!("{user}@{server}.0")
-        } else {
-            format!("{user}:{device_id}@{server}.0")
-        };
-        if backend.get_session(&addr).await?.is_some() {
-            results.push(addr);
-        }
-    }
-    Ok(results)
 }
 
 /// Assert that ALL sessions for a user are under LID, NONE under PN.
@@ -81,7 +65,7 @@ async fn assert_lid_only_sessions(
         lid_sessions.len(),
         lid_sessions
             .first()
-            .map(|s| mask_addr(s))
+            .map(|(addr, _)| mask_addr(addr))
             .unwrap_or_default()
     );
 }
@@ -98,8 +82,8 @@ async fn test_sessions_stored_under_lid_not_pn() -> anyhow::Result<()> {
 
     let jid_a = client_a.jid().await;
     let jid_b = client_b.jid().await;
-    let lid_a = client_a.client.get_lid().expect("A should have LID");
-    let lid_b = client_b.client.get_lid().expect("B should have LID");
+    let lid_a = client_a.client.lid().expect("A should have LID");
+    let lid_b = client_b.client.lid().expect("B should have LID");
 
     // Roundtrip to establish sessions in both directions
     send_and_expect_text(
@@ -163,7 +147,7 @@ async fn test_multiple_sends_stay_lid_only() -> anyhow::Result<()> {
     let mut client_b = TestClient::connect("e2e_lid_multi_send_b").await?;
 
     let jid_b = client_b.jid().await;
-    let lid_b = client_b.client.get_lid().expect("B should have LID");
+    let lid_b = client_b.client.lid().expect("B should have LID");
 
     // Send 5 messages sequentially
     for i in 1..=5 {
@@ -210,7 +194,7 @@ async fn test_stale_pn_session_does_not_break_lid_messaging() -> anyhow::Result<
 
     let jid_a = client_a.jid().await;
     let jid_b = client_b.jid().await;
-    let lid_b = client_b.client.get_lid().expect("B should have LID");
+    let lid_b = client_b.client.lid().expect("B should have LID");
 
     // First, establish a normal LID session via roundtrip
     send_and_expect_text(
@@ -230,17 +214,20 @@ async fn test_stale_pn_session_does_not_break_lid_messaging() -> anyhow::Result<
     )
     .await?;
 
+    // Settle the coalesced flush before reading durable session state: the
+    // reply above created A's inbound session in the write-behind cache.
+    client_a.client.flush_pending_signal_state().await?;
     let backend_a = client_a.client.persistence_manager().backend();
 
-    // Read the existing LID session data
-    let lid_addr = format!("{}@lid.0", lid_b.user);
+    // Read the existing LID session data at B's connected device (companion, not 0).
+    let lid_addr = peer_session_addr(&lid_b.user, "lid", lid_b.device);
     let lid_session_data = backend_a
         .get_session(&lid_addr)
         .await?
         .expect("LID session should exist after roundtrip");
 
     // Inject a copy under the PN address (simulates legacy database state)
-    let pn_addr = format!("{}@c.us.0", jid_b.user);
+    let pn_addr = peer_session_addr(&jid_b.user, "c.us", jid_b.device);
     backend_a.put_session(&pn_addr, &lid_session_data).await?;
     info!("Injected stale PN session at {}", mask_addr(&pn_addr));
 
@@ -273,6 +260,9 @@ async fn test_stale_pn_session_does_not_break_lid_messaging() -> anyhow::Result<
     .await?;
     info!("Messaging works despite stale PN session in DB");
 
+    // Settle the coalesced receive-path flush (A received the post-inject
+    // reply) before reading.
+    client_a.client.flush_pending_signal_state().await?;
     // LID session should still be authoritative
     assert!(
         backend_a.get_session(&lid_addr).await?.is_some(),
@@ -280,17 +270,33 @@ async fn test_stale_pn_session_does_not_break_lid_messaging() -> anyhow::Result<
     );
 
     // No undecryptable events on either side
+    client_b
+        .client
+        .send_message(jid_a.clone(), text_msg("stale-pn-barrier-b2a"))
+        .await?;
     client_a
-        .assert_no_event(
-            3,
+        .assert_no_event_before(
+            30,
             |e| matches!(e, Event::UndecryptableMessage(_)),
+            |e| {
+                e.messages()
+                    .any(|m| m.message.conversation.as_deref() == Some("stale-pn-barrier-b2a"))
+            },
             "A should have no undecryptable messages with stale PN session",
         )
         .await?;
+    client_a
+        .client
+        .send_message(jid_b.clone(), text_msg("stale-pn-barrier-a2b"))
+        .await?;
     client_b
-        .assert_no_event(
-            3,
+        .assert_no_event_before(
+            30,
             |e| matches!(e, Event::UndecryptableMessage(_)),
+            |e| {
+                e.messages()
+                    .any(|m| m.message.conversation.as_deref() == Some("stale-pn-barrier-a2b"))
+            },
             "B should have no undecryptable messages with stale PN session",
         )
         .await?;
@@ -312,7 +318,7 @@ async fn test_lid_session_survives_reconnect() -> anyhow::Result<()> {
 
     let jid_a = client_a.jid().await;
     let jid_b = client_b.jid().await;
-    let lid_b = client_b.client.get_lid().expect("B should have LID");
+    let lid_b = client_b.client.lid().expect("B should have LID");
 
     // Establish sessions with a roundtrip
     send_and_expect_text(
@@ -333,7 +339,8 @@ async fn test_lid_session_survives_reconnect() -> anyhow::Result<()> {
     .await?;
     info!("Sessions established");
 
-    // Verify LID-only before reconnect
+    // Verify LID-only before reconnect (settle the coalesced flush first).
+    client_a.client.flush_pending_signal_state().await?;
     let backend_a = client_a.client.persistence_manager().backend();
     assert_lid_only_sessions(&*backend_a, &jid_b.user, &lid_b.user, "Before reconnect").await;
 
@@ -364,7 +371,8 @@ async fn test_lid_session_survives_reconnect() -> anyhow::Result<()> {
     .await?;
     info!("Post-reconnect delivery confirmed (2 messages)");
 
-    // Final check: still LID-only after post-reconnect sends
+    // Final check: still LID-only after post-reconnect sends (settle first).
+    client_a.client.flush_pending_signal_state().await?;
     assert_lid_only_sessions(
         &*backend_a,
         &jid_b.user,
@@ -387,14 +395,18 @@ async fn test_own_device_0_has_lid_session_after_login() -> anyhow::Result<()> {
 
     let own_pn = client
         .client
-        .get_pn()
+        .pn()
         .expect("Client should have PN after connect");
     let own_lid = client
         .client
-        .get_lid()
+        .lid()
         .expect("Client should have LID after connect");
 
     let backend = client.client.persistence_manager().backend();
+
+    // Sessions land in the write-behind Signal cache first; settle before
+    // reading the backend directly (same as the reconnect test above).
+    client.client.flush_pending_signal_state().await?;
 
     // Device 0 is the primary phone — session should exist under LID
     let lid_addr = format!("{}@lid.0", own_lid.user);
@@ -453,17 +465,33 @@ async fn test_no_undecryptable_events_during_messaging() -> anyhow::Result<()> {
     info!("6 messages exchanged successfully");
 
     // Neither side should have any undecryptable messages
+    client_b
+        .client
+        .send_message(jid_a.clone(), text_msg("exchange-barrier-b2a"))
+        .await?;
     client_a
-        .assert_no_event(
-            3,
+        .assert_no_event_before(
+            30,
             |e| matches!(e, Event::UndecryptableMessage(_)),
+            |e| {
+                e.messages()
+                    .any(|m| m.message.conversation.as_deref() == Some("exchange-barrier-b2a"))
+            },
             "A should have no undecryptable messages",
         )
         .await?;
+    client_a
+        .client
+        .send_message(jid_b.clone(), text_msg("exchange-barrier-a2b"))
+        .await?;
     client_b
-        .assert_no_event(
-            3,
+        .assert_no_event_before(
+            30,
             |e| matches!(e, Event::UndecryptableMessage(_)),
+            |e| {
+                e.messages()
+                    .any(|m| m.message.conversation.as_deref() == Some("exchange-barrier-a2b"))
+            },
             "B should have no undecryptable messages",
         )
         .await?;
@@ -489,7 +517,7 @@ async fn test_pn_only_session_causes_undecryptable_on_lid_lookup() -> anyhow::Re
 
     let jid_a = client_a.jid().await;
     let jid_b = client_b.jid().await;
-    let lid_b = client_b.client.get_lid().expect("B should have LID");
+    let lid_b = client_b.client.lid().expect("B should have LID");
 
     // Step 1: Establish sessions via roundtrip
     send_and_expect_text(&client_a.client, &mut client_b, &jid_b, "Setup A->B", 30).await?;
@@ -511,10 +539,19 @@ async fn test_pn_only_session_causes_undecryptable_on_lid_lookup() -> anyhow::Re
     .await?;
     info!("Verified messaging works after first reconnect");
 
-    // Step 4: Simulate legacy DB — move session from LID to PN address
+    // Settle before the backend surgery below: the step-3 message left a
+    // receive-side ratchet advance in the coalesced signal cache, which a later
+    // flush would write AFTER the surgery — resurrecting the LID session this
+    // test deletes. Settle it directly (no full reconnect needed).
+    client_a.client.flush_pending_signal_state().await?;
+    info!("Settled signal cache before backend surgery");
+
+    // Step 4: Simulate legacy DB — move session from LID to PN address.
+    // Target B's connected device: under LID addressing a 1:1 peer sends from its
+    // companion, never device 0, so the inbound session lives there (not at :0).
     let backend_a = client_a.client.persistence_manager().backend();
-    let lid_addr = format!("{}@lid.0", lid_b.user);
-    let pn_addr = format!("{}@c.us.0", jid_b.user);
+    let lid_addr = peer_session_addr(&lid_b.user, "lid", lid_b.device);
+    let pn_addr = peer_session_addr(&jid_b.user, "c.us", jid_b.device);
 
     let lid_session_data = backend_a
         .get_session(&lid_addr)
@@ -547,7 +584,7 @@ async fn test_pn_only_session_causes_undecryptable_on_lid_lookup() -> anyhow::Re
     let test_text = "This should trigger NoSession";
     client_b
         .client
-        .send_message(jid_a.clone(), e2e_tests::text_msg(test_text))
+        .send_message(jid_a.clone(), text_msg(test_text))
         .await?;
     info!("B sent message to A (expecting decryption failure on A)");
 
@@ -558,11 +595,22 @@ async fn test_pn_only_session_causes_undecryptable_on_lid_lookup() -> anyhow::Re
         .expect("Message should decrypt after on-the-fly PN->LID migration");
     info!("Message decrypted despite PN-only backend state");
 
-    // No UndecryptableMessage should have been emitted
+    // Event delivery precedes the coalesced Signal flush; inspect durability only
+    // after crossing the same persistence boundary used by production shutdown.
+    client_a.client.flush_pending_signal_state().await?;
+
+    client_b
+        .client
+        .send_message(jid_a.clone(), text_msg("migration-barrier-b2a"))
+        .await?;
     client_a
-        .assert_no_event(
-            3,
+        .assert_no_event_before(
+            30,
             |e| matches!(e, Event::UndecryptableMessage(_)),
+            |e| {
+                e.messages()
+                    .any(|m| m.message.conversation.as_deref() == Some("migration-barrier-b2a"))
+            },
             "No undecryptable events after migration",
         )
         .await?;
@@ -578,6 +626,113 @@ async fn test_pn_only_session_causes_undecryptable_on_lid_lookup() -> anyhow::Re
         "PN session should be cleaned up after migration"
     );
     info!("Session correctly under LID after on-the-fly migration");
+
+    client_a.disconnect().await;
+    client_b.disconnect().await;
+    Ok(())
+}
+
+/// Regression guard for the assumption the migration tests rely on: under LID
+/// addressing a 1:1 peer is reached at its connected companion device (non-zero),
+/// so A keys B's inbound Signal session there — never at device 0. A test that
+/// hardcodes device 0 would silently exercise nothing.
+#[tokio::test]
+async fn test_inbound_1x1_session_keyed_at_companion_device() -> anyhow::Result<()> {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let mut client_a = TestClient::connect("e2e_lid_dev_a").await?;
+    let mut client_b = TestClient::connect("e2e_lid_dev_b").await?;
+    let jid_a = client_a.jid().await;
+    let jid_b = client_b.jid().await;
+    let lid_b = client_b.client.lid().expect("B should have LID");
+
+    send_and_expect_text(&client_a.client, &mut client_b, &jid_b, "hi", 30).await?;
+    send_and_expect_text(&client_b.client, &mut client_a, &jid_a, "reply", 30).await?;
+
+    assert_ne!(
+        lid_b.device, 0,
+        "a companion 1:1 peer must be addressed at a non-zero device"
+    );
+    // Settle the coalesced flush before reading durable session state.
+    client_a.client.flush_pending_signal_state().await?;
+    let backend_a = client_a.client.persistence_manager().backend();
+    let addr = peer_session_addr(&lid_b.user, "lid", lid_b.device);
+    assert!(
+        backend_a.get_session(&addr).await?.is_some(),
+        "A must hold B's inbound LID session at its companion device ({addr})"
+    );
+
+    client_a.disconnect().await;
+    client_b.disconnect().await;
+    Ok(())
+}
+
+/// After a legacy PN-only session migrates to LID on the first inbound message,
+/// follow-up messages must keep flowing on the migrated LID session — no
+/// re-migration flap, no undecryptable, and the stale PN copy stays gone.
+#[tokio::test]
+async fn test_pn_migration_is_durable_across_followup_messages() -> anyhow::Result<()> {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let mut client_a = TestClient::connect("e2e_lid_dur_a").await?;
+    let mut client_b = TestClient::connect("e2e_lid_dur_b").await?;
+    let jid_a = client_a.jid().await;
+    let jid_b = client_b.jid().await;
+    let lid_b = client_b.client.lid().expect("B should have LID");
+
+    send_and_expect_text(&client_a.client, &mut client_b, &jid_b, "setup", 30).await?;
+    send_and_expect_text(&client_b.client, &mut client_a, &jid_a, "setup reply", 30).await?;
+    client_a.reconnect_and_wait().await?;
+
+    // Downgrade B's connected-device session to PN-only (legacy state).
+    let backend_a = client_a.client.persistence_manager().backend();
+    let lid_addr = peer_session_addr(&lid_b.user, "lid", lid_b.device);
+    let pn_addr = peer_session_addr(&jid_b.user, "c.us", jid_b.device);
+    let data = backend_a
+        .get_session(&lid_addr)
+        .await?
+        .expect("LID session should exist after roundtrip");
+    backend_a.put_session(&pn_addr, &data).await?;
+    backend_a.delete_session(&lid_addr).await?;
+    client_a.reconnect_and_wait().await?;
+
+    // First inbound triggers migration; the rest must ride the migrated session.
+    for i in 0..3 {
+        send_and_expect_text(
+            &client_b.client,
+            &mut client_a,
+            &jid_a,
+            &format!("m{i}"),
+            30,
+        )
+        .await?;
+    }
+
+    // Settle the coalesced receive-path flush (A received the follow-up messages) before reading.
+    client_a.client.flush_pending_signal_state().await?;
+    assert!(
+        backend_a.get_session(&lid_addr).await?.is_some(),
+        "session stays under LID across follow-up messaging"
+    );
+    assert!(
+        backend_a.get_session(&pn_addr).await?.is_none(),
+        "stale PN copy stays gone after migration"
+    );
+    client_b
+        .client
+        .send_message(jid_a.clone(), text_msg("followup-barrier-b2a"))
+        .await?;
+    client_a
+        .assert_no_event_before(
+            30,
+            |e| matches!(e, Event::UndecryptableMessage(_)),
+            |e| {
+                e.messages()
+                    .any(|m| m.message.conversation.as_deref() == Some("followup-barrier-b2a"))
+            },
+            "no undecryptable after PN to LID migration",
+        )
+        .await?;
 
     client_a.disconnect().await;
     client_b.disconnect().await;

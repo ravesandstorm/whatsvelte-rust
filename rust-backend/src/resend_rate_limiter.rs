@@ -6,16 +6,18 @@
 //! per-message caps never engage while the aggregate rate climbs into
 //! AccountLocked. This bounds it with one token bucket per chat.
 //!
-//! A throttled resend is dropped, not queued: the requester was already marked
-//! for fresh sender-key distribution earlier in the retry path, so it recovers
-//! on the next send. Dropping keeps the hot path allocation-free with no timers.
+//! A throttled resend is dropped, not queued, and no repair runs for it:
+//! recovery needs another eligible receipt (count below the cap) while the
+//! message is still cached — refill alone repairs nothing. Dropping keeps
+//! the hot path allocation-free with no timers.
 //! Buckets refill lazily off the monotonic [`Instant`] (correct over long
 //! sessions, immune to clock jumps); the rate is atomic so it retunes live.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_lock::Mutex;
+use portable_atomic::AtomicU64;
 use wacore::time::Instant;
 use wacore_binary::jid::Jid;
 
@@ -96,7 +98,16 @@ impl ResendRateLimiter {
     /// Try to consume one resend token for `chat`. `true` allows the resend,
     /// `false` drops it. A `burst` of 0 disables the limiter (always allows) and
     /// skips all bucket work.
+    #[cfg(test)]
     pub(crate) async fn try_acquire(&self, chat: &Jid) -> bool {
+        self.try_acquire_with_clock(chat, Instant::now).await
+    }
+
+    pub(crate) async fn try_acquire_with_clock(
+        &self,
+        chat: &Jid,
+        now: impl Fn() -> Instant + wacore::sync_marker::MaybeSendSync,
+    ) -> bool {
         let burst = self.burst.load(Ordering::Relaxed);
         if burst == 0 {
             return true;
@@ -108,17 +119,15 @@ impl ResendRateLimiter {
         // (each dispatched as a detached task) share one bucket; the per-bucket
         // mutex then serializes the read-modify-write so the rate cannot be
         // bypassed by interleaving.
+        let now = &now;
         let bucket = self
             .buckets
             .get_with_by_ref(chat, async move {
-                Arc::new(Mutex::new(TokenBucket::new(burst, Instant::now())))
+                Arc::new(Mutex::new(TokenBucket::new(burst, now())))
             })
             .await;
 
-        let allowed = bucket
-            .lock()
-            .await
-            .try_take(Instant::now(), burst, refill_per_sec);
+        let allowed = bucket.lock().await.try_take(now(), burst, refill_per_sec);
         if !allowed {
             self.throttled_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -130,10 +139,10 @@ impl ResendRateLimiter {
         self.throttled_total.load(Ordering::Relaxed)
     }
 
-    /// Number of chats holding a live bucket (diagnostics).
-    #[cfg_attr(not(feature = "debug-diagnostics"), allow(dead_code))]
-    pub(crate) fn entry_count(&self) -> u64 {
-        self.buckets.entry_count()
+    /// Number of chats holding a live bucket (diagnostics). Awaited, so a
+    /// report taken during a resend burst does not read `0`.
+    pub(crate) async fn entry_count_async(&self) -> u64 {
+        self.buckets.entry_count_async().await
     }
 }
 
@@ -207,7 +216,7 @@ mod tests {
             assert!(limiter.try_acquire(&c).await);
         }
         assert_eq!(
-            limiter.entry_count(),
+            limiter.entry_count_async().await,
             0,
             "disabled limiter creates no buckets"
         );

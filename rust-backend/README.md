@@ -1,34 +1,28 @@
 # whatsapp-rust
 
+[![crates.io](https://img.shields.io/crates/v/whatsapp-rust.svg)](https://crates.io/crates/whatsapp-rust)
+[![crates.io downloads](https://img.shields.io/crates/d/whatsapp-rust.svg)](https://crates.io/crates/whatsapp-rust)
 [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/oxidezap/whatsapp-rust?utm_source=badge)
 
-A high-performance, async Rust library for the WhatsApp Web API. Inspired by [whatsmeow](https://github.com/tulir/whatsmeow) (Go) and [Baileys](https://github.com/WhiskeySockets/Baileys) (TypeScript).
+An async Rust library for WhatsApp Web. Pair a device, send and receive end-to-end encrypted messages, and build on a modular protocol stack.
 
-**[Documentation](https://whatsapp-rust.jlucaso.com)** | [llms.txt](https://whatsapp-rust.jlucaso.com/llms.txt) | [llms-full.txt](https://whatsapp-rust.jlucaso.com/llms-full.txt)
+[Documentation](https://whatsapp-rust.jlucaso.com) · [llms.txt](https://whatsapp-rust.jlucaso.com/llms.txt) · [llms-full.txt](https://whatsapp-rust.jlucaso.com/llms-full.txt)
 
-## Features
+## Capabilities
 
-- **Authentication** — QR code pairing, pair code linking, persistent sessions
-- **Messaging** — E2E encrypted (Signal Protocol), 1-on-1 and group chats, editing, reactions, quoting, receipts
-- **Media** — Upload/download images, videos, documents, GIFs, audio with automatic encryption
-- **Groups & Communities** — Create, manage, invite, membership approval, subgroup linking
-- **Newsletters** — Create, join, send messages, reactions
-- **Status** — Text, image, and video status posts with privacy controls
-- **Contacts** — Phone number lookup, profile pictures, user info, business profiles
-- **Presence & Chat State** — Online/offline, typing indicators, blocking
-- **Chat Actions** — Archive, pin, mute, star messages
-- **Profile** — Set push name, status text, profile picture
-- **Privacy** — Fetch/set privacy settings, disappearing messages
-- **Modular** — Pluggable storage, transport, HTTP client, and async runtime; SQLite, Tokio WebSocket, and ureq ship as the defaults, swap any of them with `default-features = false`
-- **Runtime agnostic** — Bring your own async runtime via the `Runtime` trait (Tokio included by default)
+- QR and pairing-code authentication with persistent sessions.
+- End-to-end encrypted direct and group messaging, media, reactions, receipts, and history sync.
+- Groups, communities, newsletters, status, contacts, and privacy controls.
+- Audio and video calls, both 1:1 and group, plus call links and screen sharing. The optional `voip` feature provides native relay transport and MLOW/Opus audio. Video takes application-supplied H.264 frames ([media API and codec options](https://github.com/oxidezap/whatsapp-rust-docs)).
+- Replaceable storage, transport, HTTP client, and runtime. The default features include SQLite, Tokio WebSocket, ureq, and Tokio. Applications still choose a storage backend. Native plugins are [opt-in](agent_docs/architecture.md).
 
-For the full API reference and guides, see the **[documentation](https://whatsapp-rust.jlucaso.com)**.
+The [support qualification matrix](agent_docs/support.md) records maintained target, feature, runtime, and storage checks. Windows/macOS are unqualified and ESP32 remains experimental; a Linux build does not establish support on those platforms.
 
-## Quick Start
+## Quick start
 
 ```toml
 [dependencies]
-whatsapp-rust = "0.6"
+whatsapp-rust = "0.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 
@@ -38,7 +32,7 @@ use whatsapp_rust::prelude::*;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bot = Bot::builder()
-        .with_backend(SqliteStore::new("whatsapp.db").await?)
+        .with_backend(SqliteStore::open("whatsapp.db").await?)
         .on_qr_code(|code, _timeout| async move {
             println!("Scan to pair:\n{code}");
         })
@@ -50,77 +44,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()
         .await?;
 
-    // Runs until logout or shutdown; a single await.
     bot.run().await;
     Ok(())
 }
 ```
 
-The default cargo features wire up the Tokio WebSocket transport, the ureq HTTP client, the SQLite store, and the Tokio runtime; only the storage backend has to be chosen explicitly. Every piece is replaceable through the builder (`with_transport_factory`, `with_http_client`, `with_runtime`) for custom environments such as wasm or embedded targets.
-
-### One dependency is enough
-
-`whatsapp-rust` re-exports the whole stack, so you never need to declare the sibling crates (`wacore`, `wacore-binary`, `waproto`, `whatsapp-rust-tokio-transport`, `whatsapp-rust-ureq-http-client`, `whatsapp-rust-sqlite-storage`) yourself, including when pinning a git revision:
+The main crate re-exports the bundled stack. You do not need to add its sibling crates separately. To use a specific Git revision instead of crates.io:
 
 ```toml
 [dependencies]
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "<commit>" }
 ```
 
-- Protobuf types: `whatsapp_rust::waproto::whatsapp` (aliased as `wa` in the prelude)
-- Core protocol/types: `whatsapp_rust::wacore`, `whatsapp_rust::wacore_binary` (`Jid` is also at the crate root)
-- Bundled implementations: `whatsapp_rust::transport::TokioWebSocketTransportFactory`, `whatsapp_rust::http::UreqHttpClient`, `whatsapp_rust::store::SqliteStore`, each behind its default-on cargo feature (`tokio-transport`, `ureq-client`, `sqlite-storage`)
+See the [documentation](https://whatsapp-rust.jlucaso.com) for configuration, alternative backends, and API examples.
 
-With `default-features = false`, pick only what you need (e.g. `features = ["tokio-runtime", "tokio-transport", "ureq-client"]` for a custom store while keeping the bundled networking).
+## Related projects
 
-To run the bot in the background instead of blocking, use `spawn()` and keep the handle:
+- [oxidezap/client](https://github.com/oxidezap/client): desktop and browser client built on this library as a complete application.
+- [whatsapp-rust-esp32](https://github.com/oxidezap/whatsapp-rust-esp32): end-to-end-encrypted client on ESP32 microcontrollers, demonstrating the core on constrained hardware.
+- [whatsapp-rust-bridge](https://github.com/oxidezap/whatsapp-rust-bridge): Rust/WebAssembly utilities for JavaScript, including protocol, Signal, and media operations.
+- [baileyrs](https://github.com/oxidezap/baileyrs): JavaScript library backed by Rust/WASM with a Baileys-compatible API.
+- [whatspec](https://github.com/oxidezap/whatspec): extracts a language-neutral protocol specification from WhatsApp Web. Its IR supplies protocol definitions generated here.
 
-```rust,no_run
-use whatsapp_rust::prelude::*;
+## Used by
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let bot = Bot::builder()
-        .with_backend(SqliteStore::new("whatsapp.db").await?)
-        .build()
-        .await?;
-
-    let handle = bot.spawn(); // full Client API stays available via handle.client()
-
-    tokio::signal::ctrl_c().await?;
-    handle.shutdown().await; // graceful: flushes pending state, then stops
-    Ok(())
-}
-```
-
-Run the included demo bot:
-
-```bash
-cargo run                              # QR code only
-cargo run -- -p 15551234567            # Pair code + QR code
-cargo run -- -p 15551234567 -c MYCODE  # Custom pair code
-```
-
-## Project Structure
-
-```text
-whatsapp-rust/
-├── src/                    # Main client library
-├── wacore/                 # Platform-agnostic core (no runtime deps)
-│   ├── binary/             # WhatsApp binary protocol
-│   ├── libsignal/          # Signal Protocol implementation
-│   └── appstate/           # App state management
-├── waproto/                # Protocol Buffers definitions
-├── storages/sqlite-storage # SQLite backend
-├── transports/tokio-transport
-└── http_clients/ureq-client
-```
+Browse GitHub's indexed public dependents for the [crates.io package](https://github.com/oxidezap/whatsapp-rust/network/dependents?package_id=UGFja2FnZS02MTE0MTExMzY3) and the [repository entry](https://github.com/oxidezap/whatsapp-rust/network/dependents?package_id=UGFja2FnZS03MDY4Njk1OTE3). GitHub's lists are incomplete and exclude private repositories. A zero on the repository entry does not mean nobody uses the library via Git. The sidebar counter, when shown, covers only one package.
 
 ## Disclaimer
 
-This is an unofficial, open-source reimplementation. Using custom WhatsApp clients may violate Meta's Terms of Service and could result in account suspension. Use at your own risk.
+This is an unofficial client, not affiliated with WhatsApp or Meta. Using it may violate Meta's Terms of Service and could result in account suspension.
 
 ## Acknowledgements
 
-- [whatsmeow](https://github.com/tulir/whatsmeow) (Go)
-- [Baileys](https://github.com/WhiskeySockets/Baileys) (TypeScript)
+Inspired by [whatsmeow](https://github.com/tulir/whatsmeow) and [Baileys](https://github.com/WhiskeySockets/Baileys).

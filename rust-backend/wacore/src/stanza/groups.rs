@@ -10,10 +10,62 @@
 //! - Root `participant` attribute identifies the admin/author who triggered the change
 //! - Participant lists are nested `<participant jid="..." />` children
 
+pub mod create_normalized;
+mod identity;
+#[cfg(test)]
+#[path = "groups/normalization_conformance.rs"]
+mod normalization_conformance;
+pub mod normalization_warning;
+pub mod normalized;
+
 use crate::WireEnum;
 use serde::Serialize;
 use wacore_binary::Jid;
 use wacore_binary::{Node, NodeRef};
+
+const MISSING_PARTICIPANT_IDENTIFICATION_TAG: &str = "missing_participant_identification";
+
+/// Tag of the server-originated `<groups_dirty>` child.
+const GROUPS_DIRTY_TAG: &str = "groups_dirty";
+
+/// Parse the server's "these groups went stale" notification.
+///
+/// ```xml
+/// <notification type="w:gp2" from="s.whatsapp.net" id="..." t="...">
+///   <groups_dirty><group jid="...@g.us"/></groups_dirty>
+/// </notification>
+/// ```
+///
+/// WA Web gives this shape a parser of its own
+/// (`WASmaxInGroupsGroupsDirtyNotificationRequest`) rather than routing it
+/// through the group-notification parser, because it is the one `w:gp2`
+/// stanza whose `from` is the group *server* — the parser pins it with
+/// `literalJid(attrDomainJid, "from", "g.us")` — instead of one group's JID.
+/// The groups it speaks about are named by the `<group jid>` children.
+///
+/// The discriminator is the **first** child's tag, matching
+/// `WAWebHandleGroupNotification`, which branches before its own parser runs:
+///
+/// ```js
+/// var r = t[0], a = r.tag;
+/// if (a === "groups_dirty")
+///   return handleGroupsDirtyNotificationJob(e)
+/// ```
+///
+/// Returns `None` for an ordinary group update, which
+/// [`GroupNotification::try_from_node_ref`] handles.
+pub fn parse_groups_dirty(node: &NodeRef<'_>) -> Option<Vec<Jid>> {
+    let dirty = node
+        .children()
+        .and_then(|children| children.first())
+        .filter(|first| first.tag.as_ref() == GROUPS_DIRTY_TAG)?;
+    Some(
+        dirty
+            .get_children_by_tag("group")
+            .filter_map(|group| group.attrs().optional_jid("jid"))
+            .collect(),
+    )
+}
 
 /// How a membership request was initiated.
 ///
@@ -30,36 +82,57 @@ pub enum MembershipRequestMethod {
 }
 
 /// Parsed group notification containing one or more actions.
-#[derive(Debug, Clone)]
+///
+/// Construct synthetic notifications with [`Self::builder`]. New optional fields
+/// may be added; external patterns must include `..`.
+#[derive(Debug, Clone, bon::Builder)]
+#[non_exhaustive]
 pub struct GroupNotification {
     /// Group JID (from `from` attribute)
     pub group_jid: Jid,
+    /// Notification stanza identifier (from `id`).
+    pub notification_id: Option<String>,
+    /// Display name supplied with the notification.
+    pub notify: Option<String>,
+    /// Raw offline-delivery marker supplied with the notification.
+    pub offline: Option<String>,
     /// Admin/user who triggered the notification (from `participant` attribute)
     pub participant: Option<Jid>,
     /// Phone number JID of the participant (from `participant_pn` attribute, for LID groups)
     pub participant_pn: Option<Jid>,
+    /// Username of the participant (from `participant_username`, when username
+    /// addressing is enabled for the account).
+    pub participant_username: Option<String>,
+    /// ISO country code supplied for the participant on newer group notifications.
+    pub participant_country_code: Option<String>,
     /// Timestamp (from `t` attribute, unix seconds)
     pub timestamp: u64,
-    /// Whether the group uses LID addressing mode (from `addressing_mode="lid"`)
-    pub is_lid_addressing_mode: bool,
+    /// The group's addressing mode (from `addressing_mode`); absent or
+    /// unrecognized values read as phone-number addressing, as before.
+    pub addressing_mode: crate::types::message::AddressingMode,
+    /// Whether at least one participant identity was omitted by the server.
+    pub has_incomplete_participant_information: bool,
     /// One or more actions in this notification
     pub actions: Vec<GroupNotificationAction>,
 }
 
-/// Admin tier from `<participant type="...">`. Mirrors
-/// `GROUP_PARTICIPANT_TYPES` in `WAWebGroupApiConst`.
+pub use crate::types::wire_enums::GroupParticipantType;
+
+/// Delivery state for history shared with a newly joined participant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireEnum)]
-pub enum GroupParticipantType {
-    #[wire_default]
-    #[wire = "participant"]
-    Participant,
-    #[wire = "admin"]
-    Admin,
-    #[wire = "superadmin"]
-    SuperAdmin,
+pub enum GroupHistorySentState {
+    #[wire = "HISTORY_NOT_SENT"]
+    HistoryNotSent,
+    #[wire = "HISTORY_SENT"]
+    HistorySent,
+    #[wire = "NOTICE_SENT"]
+    NoticeSent,
 }
 
 /// Participant info extracted from `<participant>` child elements.
+///
+/// Construct fixtures with [`Self::builder`], supplying `jid` and any optional
+/// metadata. External patterns must include `..` to permit future metadata.
 ///
 /// Wire format:
 /// ```xml
@@ -73,7 +146,8 @@ pub enum GroupParticipantType {
 /// `username`. WA Web's `WAWebHandleGroupNotification` y() reads all of
 /// these into the participant model so the UI can render notifications
 /// and patch admin caches without resolving the contact locally.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
 pub struct GroupParticipantInfo {
     pub jid: Jid,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,9 +172,17 @@ pub struct GroupParticipantInfo {
     /// admin UI for tenure display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub join_time: Option<u64>,
+    /// Delivery state for post-join group history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_history_sent_state: Option<GroupHistorySentState>,
 }
 
-/// All possible group notification action types.
+/// Group notification actions recognized by this snapshot.
+///
+/// Use the associated factory builders for named-field actions, and match them
+/// with `..`. Match the enum with a fallback arm for future typed actions.
+/// `Unknown` preserves an unrecognized wire tag; it is distinct from a future
+/// Rust variant added to this enum.
 ///
 /// Maps 1:1 to `GROUP_NOTIFICATION_TAG` child element tags from WhatsApp Web.
 ///
@@ -111,46 +193,64 @@ pub struct GroupParticipantInfo {
 /// read from the same table.
 #[derive(Debug, Clone, WireEnum)]
 #[wire(tag = "type")]
+#[non_exhaustive]
 pub enum GroupNotificationAction {
     // -- Participant management --
     /// `<add>` — Members added to group
     #[wire = "add"]
+    #[non_exhaustive]
     Add {
         participants: Vec<GroupParticipantInfo>,
         reason: Option<String>,
     },
     /// `<remove>` — Members removed from group
     #[wire = "remove"]
+    #[non_exhaustive]
     Remove {
         participants: Vec<GroupParticipantInfo>,
         reason: Option<String>,
     },
     /// `<promote>` — Members promoted to admin
     #[wire = "promote"]
+    #[non_exhaustive]
     Promote {
         participants: Vec<GroupParticipantInfo>,
     },
     /// `<demote>` — Members demoted from admin
     #[wire = "demote"]
+    #[non_exhaustive]
     Demote {
         participants: Vec<GroupParticipantInfo>,
     },
     /// `<modify>` — Member changed phone number
     #[wire = "modify"]
+    #[non_exhaustive]
     Modify {
         participants: Vec<GroupParticipantInfo>,
     },
 
     // -- Metadata --
-    /// `<subject subject="..." s_o="..." s_t="..."/>` — Group name changed
+    /// `<subject subject="..." s_o="..." s_o_pn="..." s_o_username="..." s_t="..."/>`
+    /// — Group name changed.
+    ///
+    /// `s_o` follows the group's addressing mode, so in a LID-addressed group it
+    /// is a `@lid` JID and the phone-number alias arrives separately in `s_o_pn`
+    /// — the same split the notification's own `participant` / `participant_pn`
+    /// pair uses.
     #[wire = "subject"]
+    #[non_exhaustive]
     Subject {
         subject: String,
         subject_owner: Option<Jid>,
+        /// Phone-number JID of the renamer when `subject_owner` is a LID.
+        subject_owner_pn: Option<Jid>,
+        /// Renamer's username, when username addressing is enabled.
+        subject_owner_username: Option<String>,
         subject_time: Option<u64>,
     },
     /// `<description id="..."><body>text</body></description>` or `<description id="..."><delete/></description>`
     #[wire = "description"]
+    #[non_exhaustive]
     Description {
         id: String,
         /// `Some(text)` = added/updated, `None` = deleted
@@ -160,6 +260,7 @@ pub enum GroupNotificationAction {
     // -- Settings --
     /// `<locked threshold="..."/>` — Only admins can edit group info
     #[wire = "locked"]
+    #[non_exhaustive]
     Locked { threshold: Option<String> },
     /// `<unlocked/>` — All members can edit group info
     #[wire = "unlocked"]
@@ -175,16 +276,19 @@ pub enum GroupNotificationAction {
     /// matching WA Web's collapsing of the two tags into one action type.
     #[wire = "ephemeral"]
     #[wire_alias = "not_ephemeral"]
+    #[non_exhaustive]
     Ephemeral {
         expiration: u32,
         trigger: Option<u32>,
     },
     /// `<membership_approval_mode><group_join state="on|off"/></membership_approval_mode>`
     #[wire = "membership_approval_mode"]
+    #[non_exhaustive]
     MembershipApprovalMode { enabled: bool },
     /// `<membership_approval_request request_method="..." parent_group_jid="..."/>`
     /// A user requested to join. Requester is on parent [`GroupNotification::participant`].
     #[wire = "membership_approval_request"]
+    #[non_exhaustive]
     MembershipApprovalRequest {
         request_method: MembershipRequestMethod,
         parent_group_jid: Option<Jid>,
@@ -192,6 +296,7 @@ pub enum GroupNotificationAction {
     /// `<created_membership_requests request_method="..." parent_group_jid="...">` —
     /// admin-side notification: new join requests appeared.
     #[wire = "created_membership_requests"]
+    #[non_exhaustive]
     CreatedMembershipRequests {
         request_method: MembershipRequestMethod,
         parent_group_jid: Option<Jid>,
@@ -200,9 +305,11 @@ pub enum GroupNotificationAction {
     },
     /// `<revoked_membership_requests>` — requests rejected by admin or cancelled by requester.
     #[wire = "revoked_membership_requests"]
+    #[non_exhaustive]
     RevokedMembershipRequests { participants: Vec<Jid> },
     /// `<member_add_mode>admin_add|all_member_add</member_add_mode>`
     #[wire = "member_add_mode"]
+    #[non_exhaustive]
     MemberAddMode { mode: String },
     /// `<no_frequently_forwarded/>` — Forwarding restricted
     #[wire = "no_frequently_forwarded"]
@@ -214,12 +321,14 @@ pub enum GroupNotificationAction {
     // -- Invites --
     /// `<invite code="..."/>` — Joined via invite link
     #[wire = "invite"]
+    #[non_exhaustive]
     Invite { code: String },
     /// `<revoke>` — Invite link revoked
     #[wire = "revoke"]
     RevokeInvite,
     /// `<growth_locked expiration="..." type="..."/>` — Invite links unavailable
     #[wire = "growth_locked"]
+    #[non_exhaustive]
     GrowthLocked { expiration: u32, lock_type: String },
     /// `<growth_unlocked/>` — Invite links available again
     #[wire = "growth_unlocked"]
@@ -228,17 +337,20 @@ pub enum GroupNotificationAction {
     // -- Group lifecycle --
     /// `<create>` — Group created (complex structure, raw node preserved)
     #[wire = "create"]
+    #[non_exhaustive]
     Create {
         #[wire(skip)]
         raw: Node,
     },
     /// `<delete>` — Group deleted
     #[wire = "delete"]
+    #[non_exhaustive]
     Delete { reason: Option<String> },
 
     // -- Community linking --
     /// `<link link_type="...">` — Subgroup linked
     #[wire = "link"]
+    #[non_exhaustive]
     Link {
         link_type: String,
         #[wire(skip)]
@@ -246,6 +358,7 @@ pub enum GroupNotificationAction {
     },
     /// `<unlink unlink_type="..." unlink_reason="...">` — Subgroup unlinked
     #[wire = "unlink"]
+    #[non_exhaustive]
     Unlink {
         unlink_type: String,
         unlink_reason: Option<String>,
@@ -254,11 +367,13 @@ pub enum GroupNotificationAction {
     },
     /// `<linked_group_promote>` — Subgroup admin elevated (community parent).
     #[wire = "linked_group_promote"]
+    #[non_exhaustive]
     LinkedGroupPromote {
         participants: Vec<GroupParticipantInfo>,
     },
     /// `<linked_group_demote>` — Subgroup admin demoted.
     #[wire = "linked_group_demote"]
+    #[non_exhaustive]
     LinkedGroupDemote {
         participants: Vec<GroupParticipantInfo>,
     },
@@ -283,6 +398,7 @@ pub enum GroupNotificationAction {
     /// optional `trigger` attribute (range 0..20 per
     /// `WASmaxInGroupsGroupInfoMixin`) identifies the source of the change.
     #[wire = "limit_sharing_enabled"]
+    #[non_exhaustive]
     LimitSharingEnabled { trigger: Option<u32> },
     /// `<allow_admin_reports/>` — Admins may receive report alerts.
     #[wire = "allow_admin_reports"]
@@ -305,12 +421,14 @@ pub enum GroupNotificationAction {
     // -- Subgroup suggestions (community) --
     /// `<created_sub_group_suggestion>` — Suggested subgroup added.
     #[wire = "created_sub_group_suggestion"]
+    #[non_exhaustive]
     CreatedSubGroupSuggestion {
         #[wire(skip)]
         raw: Node,
     },
     /// `<revoked_sub_group_suggestions>` — Subgroup suggestion revoked.
     #[wire = "revoked_sub_group_suggestions"]
+    #[non_exhaustive]
     RevokedSubGroupSuggestions {
         #[wire(skip)]
         raw: Node,
@@ -321,6 +439,7 @@ pub enum GroupNotificationAction {
     /// attribute; the new owner is in the `jid` attribute on the child.
     /// `sub_group_suggestions` lists the affected subgroup JIDs.
     #[wire = "change_number"]
+    #[non_exhaustive]
     ChangeNumber {
         new_owner: Option<Jid>,
         sub_group_suggestions: Vec<Jid>,
@@ -330,35 +449,278 @@ pub enum GroupNotificationAction {
     /// Unknown child tag — preserved for forward compatibility. The `tag`
     /// field is what `wire_tag()` returns, so roundtrips stay intact.
     #[wire_fallback]
+    #[non_exhaustive]
     Unknown { tag: String },
 }
 
+#[bon::bon]
+impl GroupNotificationAction {
+    /// Construct the `Add` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn add(participants: Vec<GroupParticipantInfo>, reason: Option<String>) -> Self {
+        Self::Add {
+            participants,
+            reason,
+        }
+    }
+
+    /// Construct the `Remove` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn remove(participants: Vec<GroupParticipantInfo>, reason: Option<String>) -> Self {
+        Self::Remove {
+            participants,
+            reason,
+        }
+    }
+
+    /// Construct the `Promote` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn promote(participants: Vec<GroupParticipantInfo>) -> Self {
+        Self::Promote { participants }
+    }
+
+    /// Construct the `Demote` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn demote(participants: Vec<GroupParticipantInfo>) -> Self {
+        Self::Demote { participants }
+    }
+
+    /// Construct the `Modify` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn modify(participants: Vec<GroupParticipantInfo>) -> Self {
+        Self::Modify { participants }
+    }
+
+    /// Construct the `Subject` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn subject(
+        subject: String,
+        subject_owner: Option<Jid>,
+        subject_owner_pn: Option<Jid>,
+        subject_owner_username: Option<String>,
+        subject_time: Option<u64>,
+    ) -> Self {
+        Self::Subject {
+            subject,
+            subject_owner,
+            subject_owner_pn,
+            subject_owner_username,
+            subject_time,
+        }
+    }
+
+    /// Construct the `Description` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn description(id: String, description: Option<String>) -> Self {
+        Self::Description { id, description }
+    }
+
+    /// Construct the `Locked` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn locked(threshold: Option<String>) -> Self {
+        Self::Locked { threshold }
+    }
+
+    /// Construct the `Ephemeral` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn ephemeral(expiration: u32, trigger: Option<u32>) -> Self {
+        Self::Ephemeral {
+            expiration,
+            trigger,
+        }
+    }
+
+    /// Construct the `MembershipApprovalMode` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn membership_approval_mode(enabled: bool) -> Self {
+        Self::MembershipApprovalMode { enabled }
+    }
+
+    /// Construct the `MembershipApprovalRequest` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn membership_approval_request(
+        request_method: MembershipRequestMethod,
+        parent_group_jid: Option<Jid>,
+    ) -> Self {
+        Self::MembershipApprovalRequest {
+            request_method,
+            parent_group_jid,
+        }
+    }
+
+    /// Construct the `CreatedMembershipRequests` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn created_membership_requests(
+        request_method: MembershipRequestMethod,
+        parent_group_jid: Option<Jid>,
+        requests: Vec<GroupParticipantInfo>,
+    ) -> Self {
+        Self::CreatedMembershipRequests {
+            request_method,
+            parent_group_jid,
+            requests,
+        }
+    }
+
+    /// Construct the `RevokedMembershipRequests` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn revoked_membership_requests(participants: Vec<Jid>) -> Self {
+        Self::RevokedMembershipRequests { participants }
+    }
+
+    /// Construct the `MemberAddMode` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn member_add_mode(mode: String) -> Self {
+        Self::MemberAddMode { mode }
+    }
+
+    /// Construct the `Invite` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn invite(code: String) -> Self {
+        Self::Invite { code }
+    }
+
+    /// Construct the `GrowthLocked` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn growth_locked(expiration: u32, lock_type: String) -> Self {
+        Self::GrowthLocked {
+            expiration,
+            lock_type,
+        }
+    }
+
+    /// Construct the `Create` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn create(raw: Node) -> Self {
+        Self::Create { raw }
+    }
+
+    /// Construct the `Delete` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn delete(reason: Option<String>) -> Self {
+        Self::Delete { reason }
+    }
+
+    /// Construct the `Link` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn link(link_type: String, raw: Node) -> Self {
+        Self::Link { link_type, raw }
+    }
+
+    /// Construct the `Unlink` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn unlink(unlink_type: String, unlink_reason: Option<String>, raw: Node) -> Self {
+        Self::Unlink {
+            unlink_type,
+            unlink_reason,
+            raw,
+        }
+    }
+
+    /// Construct the `LinkedGroupPromote` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn linked_group_promote(participants: Vec<GroupParticipantInfo>) -> Self {
+        Self::LinkedGroupPromote { participants }
+    }
+
+    /// Construct the `LinkedGroupDemote` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn linked_group_demote(participants: Vec<GroupParticipantInfo>) -> Self {
+        Self::LinkedGroupDemote { participants }
+    }
+
+    /// Construct the `LimitSharingEnabled` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn limit_sharing_enabled(trigger: Option<u32>) -> Self {
+        Self::LimitSharingEnabled { trigger }
+    }
+
+    /// Construct the `CreatedSubGroupSuggestion` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn created_sub_group_suggestion(raw: Node) -> Self {
+        Self::CreatedSubGroupSuggestion { raw }
+    }
+
+    /// Construct the `RevokedSubGroupSuggestions` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn revoked_sub_group_suggestions(raw: Node) -> Self {
+        Self::RevokedSubGroupSuggestions { raw }
+    }
+
+    /// Construct the `ChangeNumber` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn change_number(new_owner: Option<Jid>, sub_group_suggestions: Vec<Jid>) -> Self {
+        Self::ChangeNumber {
+            new_owner,
+            sub_group_suggestions,
+        }
+    }
+
+    /// Construct the `Unknown` action through its extensible builder.
+    #[builder(finish_fn = build)]
+    pub fn unknown(tag: String) -> Self {
+        Self::Unknown { tag }
+    }
+}
+
 impl GroupNotification {
-    /// Parse from a `NodeRef`. Most fields are zero-copy; `Create`, `Link`,
+    /// Compatibility parser with permissive defaults and raw payload variants.
+    /// The contextual parser supplies source-qualified guards and owned actions.
+    /// Most fields are zero-copy; `Create`, `Link`,
     /// `Unlink`, `CreatedSubGroupSuggestion` and `RevokedSubGroupSuggestions`
     /// call `.to_owned()` to store their child as `raw: Node`.
     pub fn try_from_node_ref(node: &NodeRef<'_>) -> Option<Self> {
         let mut attrs = node.attrs();
         let group_jid = attrs.optional_jid("from")?;
+        let notification_id = attrs.optional_string("id").map(|value| value.into_owned());
+        let notify = attrs
+            .optional_string("notify")
+            .map(|value| value.into_owned());
+        let offline = attrs
+            .optional_string("offline")
+            .map(|value| value.into_owned());
         let participant = attrs.optional_jid("participant");
         let participant_pn = attrs.optional_jid("participant_pn");
+        let participant_username = attrs
+            .optional_string("participant_username")
+            .map(|value| value.into_owned());
+        let participant_country_code = attrs
+            .optional_string("participant_country_code")
+            .map(|value| value.into_owned());
         let timestamp = attrs.optional_u64("t").unwrap_or(0);
-        let is_lid_addressing_mode = node
+        let addressing_mode = node
             .get_attr("addressing_mode")
-            .map(|v| v.as_str())
-            .is_some_and(|s| s == "lid");
+            .and_then(|v| crate::types::message::AddressingMode::try_from(&*v.as_str()).ok())
+            .unwrap_or_default();
 
+        let mut has_incomplete_participant_information = false;
         let actions = node
             .children()
-            .map(|children| children.iter().filter_map(parse_action).collect())
+            .map(|children| {
+                let mut actions = Vec::with_capacity(children.len());
+                for child in children {
+                    if child.tag.as_ref() == MISSING_PARTICIPANT_IDENTIFICATION_TAG {
+                        has_incomplete_participant_information = true;
+                    } else if let Some(action) = parse_action(child) {
+                        actions.push(action);
+                    }
+                }
+                actions
+            })
             .unwrap_or_default();
 
         Some(Self {
             group_jid,
+            notification_id,
+            notify,
+            offline,
             participant,
             participant_pn,
+            participant_username,
+            participant_country_code,
             timestamp,
-            is_lid_addressing_mode,
+            addressing_mode,
+            has_incomplete_participant_information,
             actions,
         })
     }
@@ -379,7 +741,7 @@ fn parse_action(node: &NodeRef<'_>) -> Option<GroupNotificationAction> {
     use wacore_binary::NodeContentRef;
 
     // WA Web drops this child entirely; mirror that behavior.
-    if node.tag.as_ref() == "missing_participant_identification" {
+    if node.tag.as_ref() == MISSING_PARTICIPANT_IDENTIFICATION_TAG {
         return None;
     }
 
@@ -417,6 +779,11 @@ fn parse_action(node: &NodeRef<'_>) -> Option<GroupNotificationAction> {
                 .unwrap_or_default()
                 .to_string(),
             subject_owner: node.attrs().optional_jid("s_o"),
+            subject_owner_pn: node.attrs().optional_jid("s_o_pn"),
+            subject_owner_username: node
+                .attrs()
+                .optional_string("s_o_username")
+                .map(|value| value.into_owned()),
             subject_time: node.attrs().optional_u64("s_t"),
         },
         T::Description => {
@@ -489,7 +856,7 @@ fn parse_action(node: &NodeRef<'_>) -> Option<GroupNotificationAction> {
             GroupNotificationAction::RevokedMembershipRequests { participants }
         }
         T::MemberAddMode => {
-            let mode = match node.content.as_deref() {
+            let mode = match node.content.as_ref() {
                 Some(NodeContentRef::String(s)) => s.to_string(),
                 Some(NodeContentRef::Bytes(b)) => String::from_utf8_lossy(b.as_ref()).into_owned(),
                 _ => String::new(),
@@ -607,9 +974,9 @@ fn parse_participants(node: &NodeRef<'_>) -> Vec<GroupParticipantInfo> {
                     let display_name = attrs
                         .optional_string("display_name")
                         .map(|s| s.into_owned());
-                    // WA Web y(): `maybeAttrEnum("type", GROUP_PARTICIPANT_TYPES)
-                    // != null ? _ : "participant"`. Missing and unknown both
-                    // collapse to `Participant`, so the field is always Some.
+                    // Preserve the legacy API's unknown-role fallback. The
+                    // source-qualified contextual parser rejects an unknown
+                    // present role; upstream maybeAttrEnum defaults only absence.
                     let r#type = Some(
                         attrs
                             .optional_string("type")
@@ -617,8 +984,14 @@ fn parse_participants(node: &NodeRef<'_>) -> Vec<GroupParticipantInfo> {
                             .unwrap_or(GroupParticipantType::Participant),
                     );
                     let lid = attrs.optional_jid("lid");
-                    let username = attrs.optional_string("username").map(|s| s.into_owned());
+                    let username = attrs
+                        .optional_string("username")
+                        .or_else(|| attrs.optional_string("participant_username"))
+                        .map(|s| s.into_owned());
                     let join_time = attrs.optional_u64("join_time");
+                    let group_history_sent_state = attrs
+                        .optional_string("group_history_sent_state")
+                        .and_then(|value| GroupHistorySentState::try_from(value.as_ref()).ok());
                     Some(GroupParticipantInfo {
                         jid,
                         phone_number,
@@ -627,6 +1000,7 @@ fn parse_participants(node: &NodeRef<'_>) -> Vec<GroupParticipantInfo> {
                         lid,
                         username,
                         join_time,
+                        group_history_sent_state,
                     })
                 })
                 .collect()
@@ -656,6 +1030,7 @@ fn parse_requested_users(node: &NodeRef<'_>) -> Vec<GroupParticipantInfo> {
                         lid: None,
                         username,
                         join_time: None,
+                        group_history_sent_state: None,
                     })
                 })
                 .collect()
@@ -727,6 +1102,40 @@ mod tests {
             .attr("t", "1704067200")
             .children(children)
             .build()
+    }
+
+    #[test]
+    fn test_parse_root_participant_identity_attributes() {
+        let participant_pn: Jid = "5511888888888@s.whatsapp.net".parse().unwrap();
+        let node = NodeBuilder::new("notification")
+            .attr("type", "w:gp2")
+            .attr("from", group_jid())
+            .attr("id", "GP-ROOT-1")
+            .attr("participant", "271060335329480@lid")
+            .attr("participant_pn", participant_pn.clone())
+            .attr("participant_username", "group-admin")
+            .attr("participant_country_code", "BR")
+            .attr("notify", "Group Admin")
+            .attr("offline", "1")
+            .attr("t", "1704067200")
+            .children(vec![
+                NodeBuilder::new(MISSING_PARTICIPANT_IDENTIFICATION_TAG).build(),
+                NodeBuilder::new("announcement").build(),
+            ])
+            .build();
+
+        let notification = GroupNotification::try_from_node_ref(&node.as_node_ref()).unwrap();
+        assert_eq!(notification.notification_id.as_deref(), Some("GP-ROOT-1"));
+        assert_eq!(notification.notify.as_deref(), Some("Group Admin"));
+        assert_eq!(notification.offline.as_deref(), Some("1"));
+        assert_eq!(notification.participant_pn, Some(participant_pn));
+        assert_eq!(
+            notification.participant_username.as_deref(),
+            Some("group-admin")
+        );
+        assert_eq!(notification.participant_country_code.as_deref(), Some("BR"));
+        assert!(notification.has_incomplete_participant_information);
+        assert_eq!(notification.actions.len(), 1);
     }
 
     #[test]
@@ -826,8 +1235,10 @@ mod tests {
                         .attr("jid", "55510000001@s.whatsapp.net")
                         .attr("type", "admin")
                         .attr("lid", "99900000000001@lid")
+                        .attr("participant_username", "legacy-alice")
                         .attr("username", "alice")
                         .attr("join_time", "1700000000")
+                        .attr("group_history_sent_state", "NOTICE_SENT")
                         .build(),
                 ])
                 .build(),
@@ -844,6 +1255,10 @@ mod tests {
                 );
                 assert_eq!(p.username.as_deref(), Some("alice"));
                 assert_eq!(p.join_time, Some(1700000000));
+                assert_eq!(
+                    p.group_history_sent_state,
+                    Some(GroupHistorySentState::NoticeSent)
+                );
             }
             other => panic!("expected Add, got {:?}", other),
         }
@@ -961,6 +1376,7 @@ mod tests {
                 subject,
                 subject_owner,
                 subject_time,
+                ..
             } => {
                 assert_eq!(subject, "New Group Name");
                 assert_eq!(*subject_owner, Some(admin_jid()));
@@ -968,6 +1384,76 @@ mod tests {
             }
             other => panic!("expected Subject, got {:?}", other),
         }
+    }
+
+    /// A LID-addressed group names the renamer by LID in `s_o` and carries the
+    /// phone-number alias in `s_o_pn` (plus `s_o_username`), the same split the
+    /// notification root uses for `participant` / `participant_pn`. Reading
+    /// only `s_o` leaves a consumer with a LID it cannot resolve to a contact.
+    #[test]
+    fn test_parse_subject_notification_carries_owner_pn_and_username() {
+        let owner_lid: Jid = "271060335329480@lid".parse().unwrap();
+        let node = make_notification(vec![
+            NodeBuilder::new("subject")
+                .attr("subject", "New Group Name")
+                .attr("s_o", owner_lid.clone())
+                .attr("s_o_pn", admin_jid())
+                .attr("s_o_username", "group-admin")
+                .attr("s_t", "1704067200")
+                .build(),
+        ]);
+
+        let notif = GroupNotification::try_from_node_ref(&node.as_node_ref()).unwrap();
+        match &notif.actions[0] {
+            GroupNotificationAction::Subject {
+                subject,
+                subject_owner,
+                subject_owner_pn,
+                subject_owner_username,
+                subject_time,
+            } => {
+                assert_eq!(subject, "New Group Name");
+                assert_eq!(*subject_owner, Some(owner_lid));
+                assert_eq!(*subject_owner_pn, Some(admin_jid()));
+                assert_eq!(subject_owner_username.as_deref(), Some("group-admin"));
+                assert_eq!(*subject_time, Some(1704067200));
+            }
+            other => panic!("expected Subject, got {:?}", other),
+        }
+    }
+
+    /// `<groups_dirty>` is the one `w:gp2` stanza whose `from` is the server
+    /// rather than a group; the groups it speaks about are its `<group jid>`
+    /// children.
+    #[test]
+    fn test_parse_groups_dirty_collects_group_jids() {
+        let a: Jid = "120363000000000001@g.us".parse().unwrap();
+        let b: Jid = "120363000000000002@g.us".parse().unwrap();
+        let node = NodeBuilder::new("notification")
+            .attr("type", "w:gp2")
+            .attr("from", "g.us")
+            .attr("id", "GD-1")
+            .attr("t", "1704067200")
+            .children(vec![
+                NodeBuilder::new("groups_dirty")
+                    .children(vec![
+                        NodeBuilder::new("group").attr("jid", a.clone()).build(),
+                        NodeBuilder::new("group").attr("jid", b.clone()).build(),
+                    ])
+                    .build(),
+            ])
+            .build();
+
+        let groups = parse_groups_dirty(&node.as_node_ref())
+            .expect("a groups_dirty notification must be recognized");
+        assert_eq!(groups, vec![a, b]);
+    }
+
+    /// An ordinary group update must not be mistaken for one.
+    #[test]
+    fn test_parse_groups_dirty_ignores_ordinary_group_notification() {
+        let node = make_notification(vec![NodeBuilder::new("announcement").build()]);
+        assert!(parse_groups_dirty(&node.as_node_ref()).is_none());
     }
 
     #[test]
@@ -1510,6 +1996,8 @@ mod tests {
             GroupNotificationAction::Subject {
                 subject: "s".into(),
                 subject_owner: None,
+                subject_owner_pn: None,
+                subject_owner_username: None,
                 subject_time: None,
             },
             GroupNotificationAction::Description {
@@ -1646,3 +2134,11 @@ mod tests {
         }
     }
 }
+
+pub mod actions_normalized;
+pub(super) mod envelope_runtime;
+pub mod link_normalized;
+pub mod suggestions_normalized;
+
+mod legacy_adapter;
+pub mod normalized_notification;

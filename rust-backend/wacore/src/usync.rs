@@ -1,7 +1,17 @@
-use anyhow::{Result, anyhow};
-use wacore_binary::Jid;
-use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{Node, NodeRef};
+use crate::iq::usync::{parse_usync_response, project_device_list_response};
+use crate::types::byte_roles::SignedKeyIndexBytes;
+use wacore_binary::{Jid, Node};
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum UsyncResponseError {
+    #[error("{0}")]
+    Parse(#[from] crate::iq::usync::UsyncParseError),
+    #[error("{0}")]
+    Projection(#[from] crate::iq::usync::UsyncProjectionError),
+}
+
+debug_as_display!(UsyncResponseError);
 
 /// A LID mapping learned from usync response
 #[derive(Debug, Clone)]
@@ -16,6 +26,25 @@ pub struct UsyncLidMapping {
 pub struct UsyncDevice {
     pub device: u16,
     pub key_index: Option<u32>,
+    /// Whether this device belongs to the hosted address space.
+    pub is_hosted: bool,
+}
+
+impl UsyncDevice {
+    /// Construct a regular device entry.
+    pub const fn new(device: u16, key_index: Option<u32>) -> Self {
+        Self {
+            device,
+            key_index,
+            is_hosted: false,
+        }
+    }
+
+    /// Apply the hosted bit reported by the device list.
+    pub const fn with_hosting(mut self, is_hosted: bool) -> Self {
+        self.is_hosted = is_hosted;
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -23,179 +52,34 @@ pub struct UserDeviceList {
     pub user: Jid,
     pub devices: Vec<UsyncDevice>,
     pub phash: Option<String>,
-    pub key_index_bytes: Option<Vec<u8>>,
-}
-
-pub fn build_get_user_devices_query(jids: &[Jid], sid: &str) -> Node {
-    let user_nodes = jids
-        .iter()
-        .map(|jid| {
-            NodeBuilder::new("user")
-                .attr("jid", jid.to_non_ad())
-                .build()
-        })
-        .collect::<Vec<_>>();
-
-    let query_node = NodeBuilder::new("query")
-        .children([NodeBuilder::new("devices").attr("version", "2").build()])
-        .build();
-
-    let list_node = NodeBuilder::new("list").children(user_nodes).build();
-
-    NodeBuilder::new("usync")
-        .attrs([
-            ("context", "message"),
-            ("index", "0"),
-            ("last", "true"),
-            ("mode", "query"),
-            ("sid", sid),
-        ])
-        .children([query_node, list_node])
-        .build()
+    pub key_index_bytes: Option<SignedKeyIndexBytes>,
 }
 
 /// Parse usync response returning devices grouped by user with phash.
 /// This is the full-featured version that includes the participant hash.
-pub fn parse_get_user_devices_response_with_phash(resp_node: &Node) -> Result<Vec<UserDeviceList>> {
-    let list_node = resp_node
-        .get_optional_child_by_tag(&["usync", "list"])
-        .ok_or_else(|| anyhow!("<usync> or <list> not found in usync response"))?;
-
-    let mut result = Vec::new();
-
-    for user_node in list_node.get_children_by_tag("user") {
-        let user_jid = user_node.attrs().jid("jid");
-        let device_list_node = user_node
-            .get_optional_child_by_tag(&["devices", "device-list"])
-            .ok_or_else(|| anyhow!("<device-list> not found for user {}", user_jid.observe()))?;
-
-        // Extract phash from device-list node attributes
-        let phash = device_list_node
-            .attrs()
-            .optional_string("hash")
-            .map(|s| s.to_string());
-
-        // Parse key-index-list from <devices> node (sibling of <device-list>)
-        // WA Web: WAWebUsyncDevice.deviceParser() extracts both deviceList and keyIndex
-        let devices_parent = user_node.get_optional_child("devices");
-        let key_index_bytes = devices_parent
-            .and_then(|dp| dp.get_optional_child("key-index-list"))
-            .and_then(|ki| match &ki.content {
-                Some(wacore_binary::NodeContent::Bytes(b)) if !b.is_empty() => Some(b.clone()),
-                _ => None,
-            });
-
-        let capacity = device_list_node.children().map_or(0, |c| c.len());
-        let mut devices = Vec::with_capacity(capacity);
-        for device_node in device_list_node.get_children_by_tag("device") {
-            let device_id_str = match device_node.attrs().optional_string("id") {
-                Some(id) => id,
-                None => {
-                    log::warn!(target: "usync", "device node missing 'id' attribute, skipping");
-                    continue;
-                }
-            };
-            let device_id: u16 = match device_id_str.parse() {
-                Ok(id) => id,
-                Err(_) => {
-                    log::warn!(target: "usync", "invalid device id '{device_id_str}' for user {}, skipping", user_jid.observe());
-                    continue;
-                }
-            };
-
-            let key_index = device_node
-                .attrs()
-                .optional_string("key-index")
-                .and_then(|s| s.parse::<u32>().ok());
-            devices.push(UsyncDevice {
-                device: device_id,
-                key_index,
-            });
-        }
-
-        // WA Web: WAWebHandleAdvForUsyncApi.handleADVSyncResult() rejects usync results
-        // that have companion devices but no signedKeyIndexBytes.
-        let has_companion = devices.iter().any(|d| d.device != 0);
-        if has_companion && key_index_bytes.is_none() {
-            log::warn!(
-                target: "usync",
-                "User {} has companion devices but no signedKeyIndexBytes, skipping",
-                user_jid.observe()
-            );
-            continue;
-        }
-
-        result.push(UserDeviceList {
-            user: user_jid.to_non_ad(),
-            devices,
-            phash,
-            key_index_bytes,
-        });
-    }
-
-    Ok(result)
+pub fn parse_get_user_devices_response_with_phash(
+    resp_node: &Node,
+) -> Result<Vec<UserDeviceList>, UsyncResponseError> {
+    let response = parse_usync_response(&resp_node.as_node_ref())?;
+    Ok(project_device_list_response(response)?.device_lists)
 }
 
 /// Parse usync response returning a flat list of device JIDs.
 /// This is a convenience wrapper around `parse_get_user_devices_response_with_phash`.
-pub fn parse_get_user_devices_response(resp_node: &Node) -> Result<Vec<Jid>> {
+pub fn parse_get_user_devices_response(resp_node: &Node) -> Result<Vec<Jid>, UsyncResponseError> {
     Ok(parse_get_user_devices_response_with_phash(resp_node)?
         .into_iter()
         .flat_map(|u| {
             let user_jid = u.user;
-            u.devices.into_iter().map(move |d| {
-                let mut jid = user_jid.clone();
-                jid.device = d.device;
-                jid
-            })
+            u.devices
+                .into_iter()
+                .map(move |d| user_jid.with_device_hosting(d.device, d.is_hosted))
         })
         .collect())
 }
 
-/// Parse LID mappings from a usync `NodeRef` response (zero-copy path).
-pub fn parse_lid_mappings_from_response(resp_node: &NodeRef<'_>) -> Vec<UsyncLidMapping> {
-    let mut mappings = Vec::new();
-
-    let list_node = match resp_node.get_optional_child_by_tag(&["usync", "list"]) {
-        Some(node) => node,
-        None => return mappings,
-    };
-
-    for user_node in list_node.get_children_by_tag("user") {
-        let user_jid_str = match user_node.attrs().optional_string("jid") {
-            Some(jid) => jid,
-            None => continue,
-        };
-        let user_jid: Jid = match user_jid_str.parse() {
-            Ok(j) => j,
-            Err(_) => continue,
-        };
-
-        if user_jid.server != wacore_binary::Server::Pn {
-            continue;
-        }
-
-        if let Some(lid_node) = user_node.get_optional_child("lid") {
-            let lid_val = match lid_node.attrs().optional_string("val") {
-                Some(v) => v,
-                None => continue,
-            };
-            if !lid_val.is_empty()
-                && let Ok(lid_jid) = lid_val.parse::<Jid>()
-                && lid_jid.server == wacore_binary::Server::Lid
-            {
-                mappings.push(UsyncLidMapping {
-                    phone_number: user_jid.user.clone(),
-                    lid: lid_jid.user.clone(),
-                });
-            }
-        }
-    }
-
-    mappings
-}
-
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use wacore_binary::builder::NodeBuilder;
@@ -217,19 +101,20 @@ mod tests {
     /// </iq>
     /// Build dummy ADV signed key index bytes for tests.
     fn build_test_key_index_bytes(device_ids: &[u16]) -> Vec<u8> {
-        use prost::Message;
+        use waproto::protobuf::Message;
         let valid_indexes: Vec<u32> = device_ids.iter().map(|&id| id as u32).collect();
-        let key_index = waproto::whatsapp::AdvKeyIndexList {
-            raw_id: Some(1),
-            timestamp: Some(1000),
-            current_index: Some(valid_indexes.iter().copied().max().unwrap_or(0)),
-            valid_indexes,
-            account_type: None,
+        let key_index = {
+            let mut proto_ = waproto::whatsapp::ADVKeyIndexList::default();
+            proto_.raw_id = Some(1);
+            proto_.timestamp = Some(1000);
+            proto_.current_index = Some(valid_indexes.iter().copied().max().unwrap_or(0));
+            proto_.valid_indexes = valid_indexes;
+            proto_
         };
-        let signed = waproto::whatsapp::AdvSignedKeyIndexList {
-            details: Some(key_index.encode_to_vec()),
-            account_signature: None,
-            account_signature_key: None,
+        let signed = {
+            let mut proto_ = waproto::whatsapp::ADVSignedKeyIndexList::default();
+            proto_.details = Some(key_index.encode_to_vec());
+            proto_
         };
         signed.encode_to_vec()
     }
@@ -429,6 +314,7 @@ mod tests {
             NodeBuilder::new("device")
                 .attr("id", "4")
                 .attr("key-index", "93")
+                .attr("is_hosted", "true")
                 .build(),
             NodeBuilder::new("device")
                 .attr("id", "24")
@@ -476,9 +362,13 @@ mod tests {
         // Device 4: key-index="93"
         assert_eq!(result[0].devices[1].device, 4);
         assert_eq!(result[0].devices[1].key_index, Some(93));
+        assert!(result[0].devices[1].is_hosted);
 
         // Device 24: key-index="113"
         assert_eq!(result[0].devices[2].device, 24);
         assert_eq!(result[0].devices[2].key_index, Some(113));
+
+        let flat = parse_get_user_devices_response(&response).unwrap();
+        assert_eq!(flat[1].server, wacore_binary::Server::Hosted);
     }
 }

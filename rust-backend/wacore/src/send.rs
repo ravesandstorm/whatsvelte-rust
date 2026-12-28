@@ -1,28 +1,25 @@
-use crate::client::context::{GroupInfo, SendContextResolver};
+use crate::client::context::{GroupRoutingInfo, SendContextResolver};
 use crate::libsignal::protocol::{
-    CiphertextMessage, IdentityChange, ProtocolAddress, SENDERKEY_MESSAGE_CURRENT_VERSION,
-    SenderKeyMessage, SenderKeyStore, SignalProtocolError, UsePQRatchet, message_encrypt,
-    process_prekey_bundle,
+    CiphertextMessage, IdentityChange, ProtocolAddress, SenderKeyStore, SerializedCiphertext,
+    UsePQRatchet, process_prekey_bundle,
 };
 use crate::libsignal::store::sender_key_name::SenderKeyName;
 use crate::messages::MessageUtils;
 use crate::reporting_token::{
-    build_reporting_node, generate_reporting_token, reporting_context_info,
+    build_reporting_node, generate_reporting_token, generate_reporting_token_from_encoded,
+    reporting_context_info,
 };
 use crate::runtime::{AbortHandle, Runtime};
 use crate::types::jid::JidExt;
-use crate::types::jid::make_sender_key_name;
+use crate::types::jid::make_sender_key_name_for_jid;
 use crate::types::message::PeerMessageOptions;
-use anyhow::{Result, anyhow, bail};
 use futures::stream::{FuturesUnordered, StreamExt};
-use prost::Message as ProtoMessage;
 use rand::{CryptoRng, Rng};
 use std::collections::HashSet;
 use std::future::Future;
 use wacore_binary::Node;
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{CompactString, Jid, JidExt as _};
-use wacore_libsignal::crypto::aes_256_cbc_encrypt_into;
 use waproto::whatsapp as wa;
 
 /// Wire-format constants (MsgCreateDeviceStanza.js).
@@ -37,6 +34,11 @@ pub(crate) mod stanza {
     pub const ENC_TYPE_PKMSG: &str = "pkmsg";
     pub const ENC_TYPE_SKMSG: &str = "skmsg";
     pub const MSG_TYPE_PAY: &str = "pay";
+    /// `<enc session_type>` of a message encrypted in a PQ session. The
+    /// marker follows the session scope selected for the send, not the
+    /// ciphertext version byte: a classic session stored at the ordinary
+    /// address also produces version-4 ciphertexts and must not be marked.
+    pub const PQ_SESSION_TYPE: &str = "pq";
 }
 
 /// Type-safe `<message type="...">` value for the send-time override.
@@ -63,6 +65,7 @@ impl StanzaType {
     }
 }
 
+mod chat_theme;
 mod classify;
 mod dm;
 mod encrypt;
@@ -71,16 +74,26 @@ mod peer;
 mod resolved_devices;
 mod status;
 
+pub use chat_theme::*;
 pub use classify::*;
 #[cfg(test)]
 pub(crate) use dm::partition_dm_devices;
-pub(crate) use dm::pkmsg_would_be_emitted;
 pub use dm::*;
 pub use encrypt::*;
 pub use group::*;
 pub use peer::*;
-pub use resolved_devices::ResolvedGroupDevices;
+pub use resolved_devices::{DmSignalAddressing, ResolvedDmDevices, ResolvedGroupDevices};
 pub use status::*;
+
+debug_as_display!(
+    DeviceEncryptionError,
+    SessionSetupError,
+    SessionPreflightError,
+    PairwiseRetryError,
+    PeerStanzaError,
+    DmStanzaError,
+    GroupStanzaError,
+);
 
 #[cfg(test)]
 mod tests;

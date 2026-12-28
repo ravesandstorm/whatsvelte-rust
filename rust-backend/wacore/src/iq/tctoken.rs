@@ -37,6 +37,7 @@
 //! ```xml
 //! <tctoken><!-- raw token bytes --></tctoken>
 //! ```
+use crate::types::byte_roles::TcToken;
 
 use crate::iq::spec::IqSpec;
 use crate::request::InfoQuery;
@@ -93,35 +94,31 @@ fn unix_now() -> i64 {
     crate::time::now_secs()
 }
 
-/// Check if a tcToken has expired using default constants.
-///
-/// For AB-prop-aware expiration, use [`is_tc_token_expired_with`].
-pub fn is_tc_token_expired(token_timestamp: i64) -> bool {
-    is_tc_token_expired_at(
-        token_timestamp,
-        unix_now(),
-        TC_TOKEN_BUCKET_DURATION,
-        TC_TOKEN_NUM_BUCKETS,
-    )
-}
-
 /// Check if a tcToken has expired using configurable receiver-side timing.
 pub fn is_tc_token_expired_with(token_timestamp: i64, config: &TcTokenConfig) -> bool {
+    is_tc_token_expired_with_at(token_timestamp, config, unix_now())
+}
+
+/// Same as [`is_tc_token_expired_with`], but against a caller-supplied `now`.
+pub fn is_tc_token_expired_with_at(token_timestamp: i64, config: &TcTokenConfig, now: i64) -> bool {
     let cfg = config.clamped();
-    is_tc_token_expired_at(
-        token_timestamp,
-        unix_now(),
-        cfg.bucket_duration,
-        cfg.num_buckets,
-    )
+    is_tc_token_expired_at(token_timestamp, now, cfg.bucket_duration, cfg.num_buckets)
 }
 
 /// Check if a sender-side timestamp has expired using sender-specific timing.
 pub fn is_sender_tc_token_expired(sender_timestamp: i64, config: &TcTokenConfig) -> bool {
+    is_sender_tc_token_expired_at(sender_timestamp, config, unix_now())
+}
+
+pub fn is_sender_tc_token_expired_at(
+    sender_timestamp: i64,
+    config: &TcTokenConfig,
+    now: i64,
+) -> bool {
     let cfg = config.clamped();
     is_tc_token_expired_at(
         sender_timestamp,
-        unix_now(),
+        now,
         cfg.sender_bucket_duration,
         cfg.sender_num_buckets,
     )
@@ -144,15 +141,8 @@ fn bucket_index(timestamp: i64, bucket_duration: i64) -> i64 {
 /// Bucket-aligned expiration cutoff matching WA Web's `tokenExpirationCutoff`.
 fn expiration_cutoff_at(now: i64, bucket_duration: i64, num_buckets: i64) -> i64 {
     let current_bucket = bucket_index(now, bucket_duration);
-    let expired_bucket = current_bucket - (num_buckets - 1);
-    expired_bucket * bucket_duration
-}
-
-/// Check if we should issue a new tcToken to a contact (default constants).
-///
-/// For AB-prop-aware check, use [`should_send_new_tc_token_with`].
-pub fn should_send_new_tc_token(sender_timestamp: Option<i64>) -> bool {
-    should_send_new_tc_token_at(sender_timestamp, unix_now(), TC_TOKEN_BUCKET_DURATION)
+    let expired_bucket = current_bucket.saturating_sub(num_buckets.saturating_sub(1));
+    expired_bucket.saturating_mul(bucket_duration)
 }
 
 /// Check if we should issue a new tcToken using configurable sender bucket duration.
@@ -160,8 +150,17 @@ pub fn should_send_new_tc_token_with(
     sender_timestamp: Option<i64>,
     config: &TcTokenConfig,
 ) -> bool {
+    should_send_new_tc_token_with_at(sender_timestamp, config, unix_now())
+}
+
+/// Same as [`should_send_new_tc_token_with`], but against a caller-supplied `now`.
+pub fn should_send_new_tc_token_with_at(
+    sender_timestamp: Option<i64>,
+    config: &TcTokenConfig,
+    now: i64,
+) -> bool {
     let cfg = config.clamped();
-    should_send_new_tc_token_at(sender_timestamp, unix_now(), cfg.sender_bucket_duration)
+    should_send_new_tc_token_at(sender_timestamp, now, cfg.sender_bucket_duration)
 }
 
 fn should_send_new_tc_token_at(
@@ -182,10 +181,28 @@ pub fn tc_token_expiration_cutoff() -> i64 {
     expiration_cutoff_at(unix_now(), TC_TOKEN_BUCKET_DURATION, TC_TOKEN_NUM_BUCKETS)
 }
 
-/// Compute the expiration cutoff using configurable timing.
+/// Compute the receiver-side expiration cutoff using configurable timing.
 pub fn tc_token_expiration_cutoff_with(config: &TcTokenConfig) -> i64 {
+    tc_token_expiration_cutoff_with_at(config, unix_now())
+}
+
+pub fn tc_token_expiration_cutoff_with_at(config: &TcTokenConfig, now: i64) -> i64 {
     let cfg = config.clamped();
-    expiration_cutoff_at(unix_now(), cfg.bucket_duration, cfg.num_buckets)
+    expiration_cutoff_at(now, cfg.bucket_duration, cfg.num_buckets)
+}
+
+/// Compute the sender-side expiration cutoff using configurable timing.
+///
+/// Sender state (issuance rate-limit) lives in a different bucket window than the
+/// received token, so pruning must evaluate it against this cutoff rather than
+/// the receiver one.
+pub fn sender_tc_token_expiration_cutoff_with(config: &TcTokenConfig) -> i64 {
+    sender_tc_token_expiration_cutoff_with_at(config, unix_now())
+}
+
+pub fn sender_tc_token_expiration_cutoff_with_at(config: &TcTokenConfig, now: i64) -> i64 {
+    let cfg = config.clamped();
+    expiration_cutoff_at(now, cfg.sender_bucket_duration, cfg.sender_num_buckets)
 }
 
 /// A token received from the server in an IQ response or notification.
@@ -194,7 +211,7 @@ pub struct ReceivedTcToken {
     /// The JID this token belongs to.
     pub jid: Jid,
     /// Raw token bytes.
-    pub token: Vec<u8>,
+    pub token: TcToken,
     /// Timestamp from the `t` attribute.
     pub timestamp: i64,
 }
@@ -203,7 +220,7 @@ pub struct ReceivedTcToken {
 #[derive(Debug, Clone)]
 pub struct ParsedTokenData {
     /// Raw token bytes.
-    pub token: Vec<u8>,
+    pub token: TcToken,
     /// Timestamp from the `t` attribute.
     pub timestamp: i64,
 }
@@ -245,8 +262,32 @@ pub struct IssuePrivacyTokensResponse {
     pub tokens: Vec<ReceivedTcToken>,
 }
 
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum TcTokenParseError {
+    #[error("<tokens> child not found")]
+    MissingTokens,
+    #[error("missing required attribute {0}")]
+    MissingAttribute(&'static str),
+    #[error("invalid timestamp '{value}': {source}")]
+    InvalidTimestamp {
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("invalid timestamp '{value}' in privacy_token notification: {source}")]
+    InvalidNotificationTimestamp {
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+}
+
+debug_as_display!(TcTokenParseError);
+
 impl IqSpec for IssuePrivacyTokensSpec {
     type Response = IssuePrivacyTokensResponse;
+    type Error = TcTokenParseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         let token_nodes: Vec<Node> = self
@@ -270,7 +311,7 @@ impl IqSpec for IssuePrivacyTokensSpec {
         )
     }
 
-    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         let tokens_node = match response.get_optional_child("tokens") {
             Some(n) => n,
             None => return Ok(IssuePrivacyTokensResponse::default()),
@@ -281,14 +322,18 @@ impl IqSpec for IssuePrivacyTokensSpec {
             let jid: Jid = token_node
                 .attrs()
                 .optional_jid("jid")
-                .ok_or_else(|| anyhow::anyhow!("missing required attribute jid"))?;
+                .ok_or(TcTokenParseError::MissingAttribute("jid"))?;
             let t_str = token_node
                 .get_attr("t")
                 .map(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing required attribute t"))?;
-            let timestamp: i64 = t_str
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid timestamp '{}': {}", t_str, e))?;
+                .ok_or(TcTokenParseError::MissingAttribute("t"))?;
+            let timestamp: i64 =
+                t_str
+                    .parse()
+                    .map_err(|source| TcTokenParseError::InvalidTimestamp {
+                        value: t_str.to_string(),
+                        source,
+                    })?;
 
             let Some(token_data) = token_node.content_bytes() else {
                 log::warn!(target: "TcToken", "Token node for {} has no binary content, skipping", jid);
@@ -297,7 +342,7 @@ impl IqSpec for IssuePrivacyTokensSpec {
 
             tokens.push(ReceivedTcToken {
                 jid,
-                token: token_data.to_vec(),
+                token: TcToken::from_vec(token_data.to_vec()),
                 timestamp,
             });
         }
@@ -313,10 +358,10 @@ impl IqSpec for IssuePrivacyTokensSpec {
 /// resolving the sender JID from the notification's `sender_lid` / `from` attributes.
 pub fn parse_privacy_token_notification(
     notification: &NodeRef<'_>,
-) -> Result<Vec<ParsedTokenData>, anyhow::Error> {
+) -> Result<Vec<ParsedTokenData>, TcTokenParseError> {
     let tokens_node = notification
         .get_optional_child("tokens")
-        .ok_or_else(|| anyhow::anyhow!("<tokens> child not found"))?;
+        .ok_or(TcTokenParseError::MissingTokens)?;
 
     let mut tokens = Vec::new();
     for token_node in tokens_node.get_children_by_tag("token") {
@@ -331,14 +376,14 @@ pub fn parse_privacy_token_notification(
         let t_str = token_node
             .get_attr("t")
             .map(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("missing required attribute t"))?;
-        let timestamp: i64 = t_str.parse().map_err(|e| {
-            anyhow::anyhow!(
-                "invalid timestamp '{}' in privacy_token notification: {}",
-                t_str,
-                e
-            )
-        })?;
+            .ok_or(TcTokenParseError::MissingAttribute("t"))?;
+        let timestamp: i64 =
+            t_str
+                .parse()
+                .map_err(|source| TcTokenParseError::InvalidNotificationTimestamp {
+                    value: t_str.to_string(),
+                    source,
+                })?;
 
         let Some(token_data) = token_node.content_bytes() else {
             log::warn!(target: "TcToken", "Notification token node has no binary content, skipping");
@@ -346,7 +391,7 @@ pub fn parse_privacy_token_notification(
         };
 
         tokens.push(ParsedTokenData {
-            token: token_data.to_vec(),
+            token: TcToken::from_vec(token_data.to_vec()),
             timestamp,
         });
     }
@@ -376,21 +421,73 @@ pub fn build_cs_token_node(token: &[u8]) -> Node {
 }
 
 /// Build a `<tctoken>` stanza child for including in outgoing messages.
-pub fn build_tc_token_node(token: &[u8]) -> Node {
-    NodeBuilder::new("tctoken").bytes(token.to_vec()).build()
+pub fn build_tc_token_node(token: &TcToken) -> Node {
+    NodeBuilder::new("tctoken")
+        .bytes(token.as_slice().to_vec())
+        .build()
 }
 
-/// Build a `<tctoken>` stanza child with timestamp attribute.
-pub fn build_tc_token_node_with_timestamp(token: &[u8], timestamp: i64) -> Node {
-    NodeBuilder::new("tctoken")
-        .attr("t", timestamp)
-        .bytes(token.to_vec())
-        .build()
+/// Which privacy token (if any) to attach to an outgoing 1:1 message stanza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyTokenChoice {
+    /// Attach the stored trusted-contact token bytes.
+    TcToken,
+    /// Attach an NCT `cstoken` fallback.
+    CsToken,
+    /// Attach nothing.
+    None,
+}
+
+/// Decide which privacy token to attach to an outgoing 1:1 message.
+///
+/// A valid received tctoken takes precedence. Only when it is missing or expired
+/// may an NCT cstoken be used, requiring `nct_send_enabled`
+/// (`wa_nct_token_send_enabled`) and available salt/recipient account LID inputs.
+/// This mirrors `WAWebSendMsgCreateFanoutStanza` in the observed WA Web
+/// 2.3000.1045368834 and 2.3000.1047483476 snapshots.
+///
+/// The first argument, formerly `tc_send_enabled`
+/// (`privacy_token_sending_on_all_1_on_1_messages`), is retained for source
+/// compatibility but is ignored: it no longer controls attachment in this path.
+/// Token validity and recipient eligibility remain the caller's responsibility.
+///
+/// ```
+/// use wacore::iq::tctoken::{choose_privacy_token, PrivacyTokenChoice};
+/// assert_eq!(choose_privacy_token(false, false, true, false), PrivacyTokenChoice::TcToken);
+/// assert_eq!(choose_privacy_token(false, true, true, true), PrivacyTokenChoice::TcToken);
+/// ```
+pub fn choose_privacy_token(
+    _tc_send_enabled: bool,
+    nct_send_enabled: bool,
+    has_valid_tc_token: bool,
+    can_build_cs_token: bool,
+) -> PrivacyTokenChoice {
+    if has_valid_tc_token {
+        PrivacyTokenChoice::TcToken
+    } else if nct_send_enabled && can_build_cs_token {
+        PrivacyTokenChoice::CsToken
+    } else {
+        PrivacyTokenChoice::None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_timestamp_debug_and_source_keep_details() {
+        let error = TcTokenParseError::InvalidTimestamp {
+            value: "invalid".into(),
+            source: "invalid".parse::<u64>().unwrap_err(),
+        };
+        assert!(format!("{error:?}").contains("invalid"));
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .is::<std::num::ParseIntError>()
+        );
+    }
 
     const DUR: i64 = TC_TOKEN_BUCKET_DURATION;
     const BUCKETS: i64 = TC_TOKEN_NUM_BUCKETS;
@@ -402,6 +499,35 @@ mod tests {
         assert_eq!(bucket_index(604800, DUR), 1);
         assert_eq!(bucket_index(1209599, DUR), 1);
         assert_eq!(bucket_index(1209600, DUR), 2);
+    }
+
+    /// The send path hands one instant to both privacy-token decisions instead
+    /// of letting each read the clock. Pin the boundary they land on.
+    #[test]
+    fn supplied_instant_decides_the_same_bucket_boundary() {
+        let config = TcTokenConfig::default().clamped();
+        let issued = 10 * config.sender_bucket_duration;
+
+        let last_second_of_bucket = issued + config.sender_bucket_duration - 1;
+        assert!(!should_send_new_tc_token_with_at(
+            Some(issued),
+            &config,
+            last_second_of_bucket
+        ));
+        assert!(should_send_new_tc_token_with_at(
+            Some(issued),
+            &config,
+            last_second_of_bucket + 1
+        ));
+
+        let stamped = 10 * config.bucket_duration;
+        let still_valid = stamped + (config.num_buckets - 1) * config.bucket_duration;
+        assert!(!is_tc_token_expired_with_at(stamped, &config, still_valid));
+        assert!(is_tc_token_expired_with_at(
+            stamped,
+            &config,
+            still_valid + config.bucket_duration
+        ));
     }
 
     #[test]
@@ -464,6 +590,74 @@ mod tests {
         let cutoff = tc_token_expiration_cutoff();
         let expected = expiration_cutoff_at(now, DUR, BUCKETS);
         assert!((cutoff - expected).abs() <= 1);
+    }
+
+    #[test]
+    fn test_expiration_cutoff_saturates_on_large_num_buckets() {
+        let now = 1_707_000_000;
+        for num_buckets in [16_000_000_000_000, i64::MAX] {
+            let config = TcTokenConfig {
+                bucket_duration: DUR,
+                num_buckets,
+                sender_bucket_duration: DUR,
+                sender_num_buckets: num_buckets,
+            };
+            assert_eq!(tc_token_expiration_cutoff_with_at(&config, now), i64::MIN);
+            assert!(!is_tc_token_expired_with_at(now, &config, now));
+            assert!(!is_tc_token_expired_with_at(0, &config, now));
+            assert_eq!(
+                sender_tc_token_expiration_cutoff_with_at(&config, now),
+                i64::MIN
+            );
+            assert!(!is_sender_tc_token_expired_at(now, &config, now));
+        }
+    }
+
+    #[test]
+    fn test_expiration_cutoff_saturates_on_extreme_timestamps() {
+        let config = TcTokenConfig {
+            bucket_duration: 1,
+            num_buckets: 4,
+            sender_bucket_duration: 1,
+            sender_num_buckets: 4,
+        };
+        assert_eq!(
+            tc_token_expiration_cutoff_with_at(&config, i64::MIN),
+            i64::MIN
+        );
+        assert!(!is_tc_token_expired_with_at(i64::MIN, &config, i64::MIN));
+
+        let single_bucket = TcTokenConfig {
+            bucket_duration: DUR,
+            num_buckets: 1,
+            sender_bucket_duration: DUR,
+            sender_num_buckets: 1,
+        };
+        let max_cutoff = tc_token_expiration_cutoff_with_at(&single_bucket, i64::MAX);
+        assert_eq!(max_cutoff, (i64::MAX / DUR) * DUR);
+        assert!(!is_tc_token_expired_with_at(
+            max_cutoff,
+            &single_bucket,
+            i64::MAX
+        ));
+        assert!(is_tc_token_expired_with_at(
+            max_cutoff - 1,
+            &single_bucket,
+            i64::MAX
+        ));
+    }
+
+    #[test]
+    fn test_expiration_cutoff_clamps_non_positive_config() {
+        let config = TcTokenConfig {
+            bucket_duration: 0,
+            num_buckets: i64::MIN,
+            sender_bucket_duration: -10,
+            sender_num_buckets: 0,
+        };
+        let now = 1_707_000_000;
+        assert_eq!(tc_token_expiration_cutoff_with_at(&config, now), now);
+        assert_eq!(sender_tc_token_expiration_cutoff_with_at(&config, now), now);
     }
 
     #[test]
@@ -535,7 +729,10 @@ mod tests {
         let result = spec.parse_response(&response.as_node_ref()).unwrap();
         assert_eq!(result.tokens.len(), 1);
         assert_eq!(result.tokens[0].jid.to_string(), "100000000000001@lid");
-        assert_eq!(result.tokens[0].token, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(
+            result.tokens[0].token,
+            TcToken::from_vec(vec![0xDE, 0xAD, 0xBE, 0xEF])
+        );
         assert_eq!(result.tokens[0].timestamp, 1707000000);
     }
 
@@ -577,8 +774,31 @@ mod tests {
 
         let tokens = parse_privacy_token_notification(&notification.as_node_ref()).unwrap();
         assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].token, vec![0xCA, 0xFE]);
+        assert_eq!(tokens[0].token, TcToken::from_vec(vec![0xCA, 0xFE]));
         assert_eq!(tokens[0].timestamp, 1707000000);
+    }
+
+    #[test]
+    fn notification_reports_invalid_timestamp_with_source() {
+        use std::error::Error;
+        let notification = NodeBuilder::new("notification")
+            .children([NodeBuilder::new("tokens")
+                .children([NodeBuilder::new("token")
+                    .attr("type", "trusted_contact")
+                    .attr("t", "invalid")
+                    .build()])
+                .build()])
+            .build();
+        let error = parse_privacy_token_notification(&notification.as_node_ref()).unwrap_err();
+        assert!(matches!(
+            error,
+            TcTokenParseError::InvalidNotificationTimestamp { .. }
+        ));
+        assert!(
+            error
+                .source()
+                .is_some_and(|source| source.is::<std::num::ParseIntError>())
+        );
     }
 
     #[test]
@@ -621,22 +841,12 @@ mod tests {
 
     #[test]
     fn test_build_tc_token_node() {
-        let node = build_tc_token_node(&[0x01, 0x02, 0x03]);
+        let node = build_tc_token_node(&TcToken::from_vec(vec![0x01, 0x02, 0x03]));
         assert_eq!(node.tag, "tctoken");
         match &node.content {
             Some(NodeContent::Bytes(data)) => assert_eq!(data, &[0x01, 0x02, 0x03]),
             _ => panic!("Expected binary content"),
         }
-    }
-
-    #[test]
-    fn test_build_tc_token_node_with_timestamp() {
-        let node = build_tc_token_node_with_timestamp(&[0x01], 1707000000);
-        assert_eq!(node.tag, "tctoken");
-        assert_eq!(
-            node.attrs().optional_string("t").as_deref(),
-            Some("1707000000")
-        );
     }
 
     #[test]
@@ -710,6 +920,96 @@ mod tests {
         match &node.content {
             Some(NodeContent::Bytes(data)) => assert_eq!(data, &[0xAA, 0xBB, 0xCC]),
             _ => panic!("Expected binary content"),
+        }
+    }
+
+    #[test]
+    fn valid_tc_token_with_legacy_flag_false_and_nct_off() {
+        assert_eq!(
+            choose_privacy_token(false, false, true, false),
+            PrivacyTokenChoice::TcToken
+        );
+    }
+
+    #[test]
+    fn valid_tc_token_with_legacy_flag_false_and_nct_available() {
+        assert_eq!(
+            choose_privacy_token(false, true, true, true),
+            PrivacyTokenChoice::TcToken
+        );
+    }
+
+    #[test]
+    fn choose_prefers_valid_tc_token() {
+        assert_eq!(
+            choose_privacy_token(true, true, true, true),
+            PrivacyTokenChoice::TcToken
+        );
+    }
+
+    #[test]
+    fn choose_falls_back_to_cs_token_when_tc_missing() {
+        // tctoken prop on, but no valid token → cstoken fallback runs.
+        assert_eq!(
+            choose_privacy_token(true, true, false, true),
+            PrivacyTokenChoice::CsToken
+        );
+    }
+
+    #[test]
+    fn choose_fallback_independent_of_legacy_flag() {
+        // NCT remains independently gated when no valid received token exists.
+        assert_eq!(
+            choose_privacy_token(false, true, false, true),
+            PrivacyTokenChoice::CsToken
+        );
+        assert_eq!(
+            choose_privacy_token(false, true, true, true),
+            PrivacyTokenChoice::TcToken
+        );
+    }
+
+    #[test]
+    fn choose_none_when_cs_token_unbuildable() {
+        assert_eq!(
+            choose_privacy_token(true, true, false, false),
+            PrivacyTokenChoice::None
+        );
+        assert_eq!(
+            choose_privacy_token(false, true, false, false),
+            PrivacyTokenChoice::None
+        );
+    }
+
+    #[test]
+    fn choose_none_without_valid_tc_token_or_nct() {
+        assert_eq!(
+            choose_privacy_token(false, false, false, true),
+            PrivacyTokenChoice::None
+        );
+    }
+
+    #[test]
+    fn privacy_token_selection_matrix() {
+        for legacy in [false, true] {
+            for nct in [false, true] {
+                for valid_tc in [false, true] {
+                    for cs_inputs in [false, true] {
+                        let expected = if valid_tc {
+                            PrivacyTokenChoice::TcToken
+                        } else if nct && cs_inputs {
+                            PrivacyTokenChoice::CsToken
+                        } else {
+                            PrivacyTokenChoice::None
+                        };
+                        assert_eq!(
+                            choose_privacy_token(legacy, nct, valid_tc, cs_inputs),
+                            expected,
+                            "legacy={legacy}, nct={nct}, valid_tc={valid_tc}, cs_inputs={cs_inputs}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
