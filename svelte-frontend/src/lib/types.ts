@@ -131,7 +131,11 @@ export interface MessageUpdateDto {
   kind: string;
   text: string | null;
   senderJid: string | null;
+  /** The same person's other address (LID or phone number), when known. */
+  senderAltJid: string | null;
   fromMe: boolean;
+  /** A revoke the server stamped as an admin's. */
+  byAdmin: boolean;
   timestamp: number;
 }
 

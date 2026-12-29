@@ -13,6 +13,7 @@ import {
   applyReceipt,
   applyRevoke,
   clearMessages,
+  isAuthor,
   removeMessage,
   type MessageStatus,
   type UiMessage,
@@ -104,6 +105,41 @@ const nextFrame = (): Promise<void> =>
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => r());
     else setTimeout(r, 0);
   });
+
+let rewrites: Promise<void> = Promise.resolve();
+
+/** Every address the sender of `u` is known by. */
+async function senderAddresses(u: MessageUpdateDto): Promise<string[]> {
+  const known = [u.senderJid, u.senderAltJid];
+  if (u.senderJid && !u.senderAltJid && !u.fromMe) {
+    try {
+      const r = await api.resolveJid(normalizeJid(u.senderJid));
+      known.push(r.pn, r.lid);
+    } catch (e) {
+      console.error("resolve editor failed", e);
+    }
+  }
+  return known.flatMap((j) => (j ? [normalizeJid(j), normalizeJid(canonicalJid(j))] : []));
+}
+
+/** Apply an edit or a delete-for-everyone. The library only checks who the
+ * sender claims wrote the target; our stored copy says who really did. Only the
+ * author may edit; the author or a group admin may delete. */
+async function applyRewrite(u: MessageUpdateDto) {
+  const addresses = await senderAddresses(u);
+  const allow = (m: UiMessage) => {
+    const ok = (u.kind === "revoke" && u.byAdmin) || isAuthor(m, u.fromMe, addresses);
+    if (!ok) console.warn(`ignored a ${u.kind} that isn't from the message's author`);
+    return ok;
+  };
+  const jid = canonicalJid(u.chatJid);
+  if (u.kind === "revoke") {
+    const senderJid = canonicalJid(u.senderJid ?? "");
+    applyRevoke(jid, u.targetId, { senderJid, fromMe: u.fromMe, timestamp: u.timestamp }, allow);
+  } else if (u.kind === "edit") {
+    applyEdit(jid, u.targetId, u.text, u.timestamp, allow);
+  }
+}
 
 export async function startEventBridge() {
   if (started) return;
@@ -231,18 +267,14 @@ export async function startEventBridge() {
   });
 
   await on<MessageUpdateDto>("wa://message/update", (u) => {
-    const jid = canonicalJid(u.chatJid);
-    const senderJid = canonicalJid(u.senderJid ?? "");
-    if (u.kind === "revoke") {
-      applyRevoke(jid, u.targetId, {
-        senderJid,
-        fromMe: u.fromMe,
-        timestamp: u.timestamp,
-      });
-    } else if (u.kind === "edit") {
-      applyEdit(jid, u.targetId, u.text, u.timestamp);
-    } else if (u.kind === "reaction") {
-      applyReaction(jid, u.targetId, normalizeJid(senderJid), u.text ?? "");
+    if (u.kind === "reaction") {
+      const reactor = normalizeJid(canonicalJid(u.senderJid ?? ""));
+      applyReaction(canonicalJid(u.chatJid), u.targetId, reactor, u.text ?? "");
+    } else {
+      // One at a time, so a slow address lookup can't reorder them.
+      rewrites = rewrites
+        .then(() => applyRewrite(u))
+        .catch((e) => console.error("message update failed", e));
     }
     void unifyLid(u.chatJid);
     if (u.senderJid && u.senderJid !== u.chatJid) void unifyLid(u.senderJid);

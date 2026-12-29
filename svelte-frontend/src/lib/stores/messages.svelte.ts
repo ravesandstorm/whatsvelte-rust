@@ -8,7 +8,7 @@
 
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import type { MessageDto, QuotedDto } from "../types";
-import { isGroup, isStatus } from "../util/jid";
+import { isGroup, isStatus, normalizeJid } from "../util/jid";
 import {
   getPersistedMessage,
   isBlankMessage,
@@ -415,11 +415,23 @@ export function mergeMessages(fromJid: string, toJid: string) {
   commit(toJid, to);
 }
 
-/** Mark a message deleted-for-everyone, inserting a tombstone if unseen. */
+/** Whether `m` was written by the person known by any of `addresses` (bare,
+ * canonical JIDs). Outside groups and statuses the other side is one party, so
+ * whose side it came from settles it. */
+export function isAuthor(m: UiMessage, fromMe: boolean, addresses: string[]): boolean {
+  if (m.fromMe || fromMe) return m.fromMe === fromMe;
+  if (!isGroup(m.chatJid) && !isStatus(m.chatJid)) return true;
+  return [m.senderJid, protoSenderJid(m)].some((j) => addresses.includes(normalizeJid(j)));
+}
+
+/** Mark a message deleted-for-everyone, inserting a tombstone if unseen.
+ * `allow` can refuse it once the target is known; pass it for anything that
+ * didn't originate in this app. */
 export function applyRevoke(
   jid: string,
   targetId: string,
   fallback?: { senderJid: string; fromMe: boolean; timestamp: number },
+  allow: (m: UiMessage) => boolean = () => true,
 ) {
   const revoke = (m: UiMessage): UiMessage => ({
     ...m,
@@ -431,13 +443,16 @@ export function applyRevoke(
   const arr = messagesByChat.get(jid);
   const idx = arr ? arr.findIndex((m) => m.id === targetId) : -1;
   if (arr && idx >= 0) {
+    if (!allow(arr[idx])) return;
     arr[idx] = revoke(arr[idx]);
     persistMessage(arr[idx]);
     commit(jid, arr);
     return;
   }
   void (async () => {
-    const patched = await patchPersistedMessage(jid, targetId, revoke);
+    const patched = await patchPersistedMessage(jid, targetId, (m) =>
+      allow(m) ? revoke(m) : null,
+    );
     if (patched || !fallback) return;
     const tombstone: UiMessage = {
       id: targetId,
@@ -488,9 +503,15 @@ function updateMessage(jid: string, targetId: string, fn: (m: UiMessage) => UiMe
   void patchPersistedMessage(jid, targetId, fn);
 }
 
-/** Replace a message's text with its edited content. */
-export function applyEdit(jid: string, targetId: string, text: string | null, editedAt: number) {
-  updateMessage(jid, targetId, (m) => ({ ...m, text, editedAt }));
+/** Replace a message's text with its edited content. `allow`: see `applyRevoke`. */
+export function applyEdit(
+  jid: string,
+  targetId: string,
+  text: string | null,
+  editedAt: number,
+  allow: (m: UiMessage) => boolean = () => true,
+) {
+  updateMessage(jid, targetId, (m) => (allow(m) ? { ...m, text, editedAt } : null));
 }
 
 /** Add/remove a reaction (empty emoji removes the reactor's reaction). */

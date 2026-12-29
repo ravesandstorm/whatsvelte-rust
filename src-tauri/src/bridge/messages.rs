@@ -2,6 +2,7 @@
 
 use whatsapp_rust::prelude::MessageInfo;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
+use whatsapp_rust::wacore::types::message::EditAttribute;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use super::content::{
@@ -44,7 +45,9 @@ fn message_update_dto(msg: &wa::Message, info: &MessageInfo) -> Option<MessageUp
         kind: kind.to_string(),
         text,
         sender_jid: Some(info.source.sender.to_string()),
+        sender_alt_jid: info.source.sender_alt.as_ref().map(|j| j.to_string()),
         from_me: info.source.is_from_me,
+        by_admin: kind == "revoke" && info.edit == EditAttribute::AdminRevoke,
         timestamp: info.timestamp.as_secs(),
     };
 
@@ -177,7 +180,9 @@ mod tests {
             "kind": kind,
             "text": text,
             "senderJid": "100000012345678:3@lid",
+            "senderAltJid": null,
             "fromMe": false,
+            "byAdmin": false,
             "timestamp": 1_700_000_000,
         })
     }
@@ -341,5 +346,27 @@ mod tests {
         for removed in [Some(""), None] {
             assert_eq!(emitted(&reaction(removed)), ("wa://message/update", update("reaction", json!(""))));
         }
+    }
+
+    #[test]
+    fn only_a_server_stamped_revoke_is_marked_as_an_admins() {
+        let mut revoke = wa::Message::default();
+        revoke.protocol_message =
+            MessageField::some(protocol(wa::message::protocol_message::Type::REVOKE));
+        let mut info = info();
+        info.source.sender_alt = Some("15551234567@s.whatsapp.net".parse().unwrap());
+        for (edit, by_admin) in [
+            (EditAttribute::AdminRevoke, true),
+            (EditAttribute::SenderRevoke, false),
+            (EditAttribute::Empty, false),
+        ] {
+            info.edit = edit;
+            let payload = outgoing(&revoke, &info).unwrap().payload;
+            assert_eq!(payload["byAdmin"], by_admin);
+            assert_eq!(payload["senderAltJid"], "15551234567@s.whatsapp.net");
+        }
+        info.edit = EditAttribute::AdminRevoke;
+        let reaction = outgoing(&reaction(Some("+1")), &info).unwrap().payload;
+        assert_eq!(reaction["byAdmin"], false);
     }
 }

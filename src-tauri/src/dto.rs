@@ -174,7 +174,12 @@ pub struct MessageUpdateDto {
     pub text: Option<String>,
     /// Who performed the update (reaction author / editor).
     pub sender_jid: Option<String>,
+    /// The same person's other address (LID or phone number), when known.
+    pub sender_alt_jid: Option<String>,
     pub from_me: bool,
+    /// A revoke the server stamped as an admin's, so it may target someone
+    /// else's message.
+    pub by_admin: bool,
     /// Unix epoch seconds.
     pub timestamp: i64,
 }
