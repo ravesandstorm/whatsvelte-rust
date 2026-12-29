@@ -3,7 +3,7 @@
     isPending,
     messagesFor,
     protoChatJid,
-    protoSenderJid,
+    protoParticipant,
     restoreMessage,
     type UiMessage,
   } from "../../lib/stores/messages.svelte";
@@ -82,7 +82,7 @@
         before.id,
         before.fromMe,
         next,
-        isGroup(before.chatJid) && !before.fromMe ? protoSenderJid(before) : null,
+        protoParticipant(before),
       );
     } catch (e) {
       console.error("react failed", e);

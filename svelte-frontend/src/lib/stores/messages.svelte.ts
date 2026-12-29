@@ -8,6 +8,7 @@
 
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import type { MessageDto, QuotedDto } from "../types";
+import { isGroup, isStatus } from "../util/jid";
 import {
   getPersistedMessage,
   isBlankMessage,
@@ -49,6 +50,13 @@ export function protoChatJid(m: UiMessage): string {
 /** The sender JID as the server knows it (for message-key participants). */
 export function protoSenderJid(m: UiMessage): string {
   return m.wireSenderJid ?? m.senderJid;
+}
+
+/** The author to name when acting on `m`: needed for someone else's group
+ * message or status, null otherwise. */
+export function protoParticipant(m: UiMessage): string | null {
+  const shared = isGroup(m.chatJid) || isStatus(m.chatJid);
+  return shared && !m.fromMe ? protoSenderJid(m) : null;
 }
 
 import { chats, chatUi } from "./chats.svelte";

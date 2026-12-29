@@ -3,13 +3,12 @@
     applyRevoke,
     isPending,
     protoChatJid,
-    protoSenderJid,
+    protoParticipant,
     removeMessage,
     restoreMessage,
     type UiMessage,
   } from "../../lib/stores/messages.svelte";
   import { showToast } from "../../lib/stores/toast.svelte";
-  import { isGroup } from "../../lib/util/jid";
   import { api } from "../../lib/ipc";
 
   let { message, onclose }: { message: UiMessage; onclose: () => void } = $props();
@@ -29,7 +28,7 @@
         protoChatJid(before),
         before.id,
         before.fromMe,
-        isGroup(before.chatJid) && !before.fromMe ? protoSenderJid(before) : null,
+        protoParticipant(before),
         before.timestamp,
       );
     } catch (e) {
