@@ -1,13 +1,13 @@
 # Common dev commands for whatsvelte-rust (Tauri monolith).
-# Note: `make server` runs the whole app (Rust backend + WebView) via tauri dev. 
+# Note: `make run` runs the whole app (Rust backend + WebView) via tauri dev. 
 
-.PHONY: help setup server dev mock mock-web build frontend fmt clippy clean
+.PHONY: help setup run dev mock mock-web build frontend fmt clippy clean
 
 help:
 	@echo "Targets:"
 	@echo "make setup	 			- Install the Tauri CLI + JS deps (run once)"
 	@echo "make run    	 			- Run the app in dev mode (tauri dev) — the continuous dev loop"
-	@echo "make dev       	 			- Alias for 'server'"
+	@echo "make dev       	 			- Alias for 'run'"
 	@echo "make mock      	 			- The real Tauri app and webview on a MOCK backend (no WhatsApp connection)"
 	@echo "make mock-web  	 			- Frontend only in a browser with mock data -> http://localhost:5174/?mock (NOT the real webview)"
 	@echo "make build     	 			- Build the single-executable bundle (tauri build, Phase 4)"
@@ -26,7 +26,7 @@ setup:
 run:
 	npm run tauri dev
 
-dev: server
+dev: run
 
 # The real app on fake data (src-tauri/src/mock.rs). Its own port means its own
 # IndexedDB origin, so the real app's cached chats are left alone.

@@ -245,8 +245,8 @@ dev DB under `rust-backend/` (override via `WA_DATA_DIR`).
 6. **`commands/auth.rs` + `commands/messaging.rs`** — Phase-1 commands only:
    `auth_status`, `auth_start_pair_code`, `connect`, `disconnect`, `auth_logout`,
    `send_text`, `send_message`, `mark_read`. Register via `invoke_handler`.
-7. **`MakeFile`** — `server: tauri dev`, `build: tauri build`.
-8. **Smoke test** — `make server`; scan the emitted QR (logged + `wa://auth/qr`),
+7. **`MakeFile`** — `run: tauri dev`, `build: tauri build`.
+8. **Smoke test** — `make run`; scan the emitted QR (logged + `wa://auth/qr`),
    confirm `wa://auth/paired` + `wa://conn/state`, send a text via `invoke` from
    the Tauri devtools console, and observe an inbound `wa://message`. No real UI
    required yet.
