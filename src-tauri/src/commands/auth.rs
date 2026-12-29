@@ -1,9 +1,11 @@
 //! Lifecycle & pairing commands.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::State;
 use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::{Client, ConnectError};
 
 use crate::dto::{PairCodeDto, StatusDto};
 use crate::error::{ApiError, ApiResult};
@@ -11,23 +13,32 @@ use crate::session::SessionManager;
 
 type Mgr<'a> = State<'a, Arc<SessionManager>>;
 
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Boot the session if needed and report login/connection state. The QR code
 /// (if not yet paired) arrives separately on the `wa://auth/qr` event.
 #[tauri::command]
 pub async fn auth_status(session_id: Option<String>, mgr: Mgr<'_>) -> ApiResult<StatusDto> {
     let (id, session) = mgr.session(session_id).await?;
-    let device = session.client.persistence_manager().get_device_snapshot();
-    let push_name = device.push_name.clone();
-    Ok(StatusDto {
-        session_id: id,
-        logged_in: session.client.is_logged_in(),
-        connected: session.client.is_connected(),
-        jid: session.client.get_pn().map(|j| j.to_string()),
-        lid: session.client.get_lid().map(|j| j.to_string()),
-        registered: device.is_registered(),
-        push_name: if push_name.is_empty() { None } else { Some(push_name) },
-    })
+    Ok(status(id, &session.client))
+}
 
+fn status(session_id: String, client: &Client) -> StatusDto {
+    let device = client.persistence_manager().get_device_snapshot();
+    let push_name = device.push_name.clone();
+    StatusDto {
+        session_id,
+        logged_in: client.is_logged_in(),
+        connected: client.is_socket_connected(),
+        jid: client.pn().map(|j| j.to_string()),
+        lid: client.lid().map(|j| j.to_string()),
+        registered: device.is_registered(),
+        push_name: if push_name.is_empty() {
+            None
+        } else {
+            Some(push_name.to_string())
+        },
+    }
 }
 
 /// Ensure the session is running so QR pairing starts. Idempotent. The code is
@@ -52,9 +63,12 @@ pub async fn auth_start_pair_code(
     // doesn't fail with IqError::NotConnected.
     session
         .client
-        .wait_for_socket(std::time::Duration::from_secs(30))
+        .wait_for_socket_ready(SOCKET_TIMEOUT)
         .await
-        .map_err(ApiError::library)?;
+        .map_err(ApiError::source_chain)?;
+    // The library refuses a second code while one is still valid; asking again
+    // replaces it.
+    session.client.cancel_pair_code().await;
     let code = session
         .client
         .pair_with_code(PairCodeOptions {
@@ -70,23 +84,45 @@ pub async fn auth_start_pair_code(
     })
 }
 
+/// Undo `disconnect`, returning once the socket is up. The session's run loop
+/// does the dialling: a connection made by hand would have no reader.
 #[tauri::command]
 pub async fn connect(session_id: Option<String>, mgr: Mgr<'_>) -> ApiResult<()> {
     let (_, session) = mgr.session(session_id).await?;
-    session.client.connect().await.map_err(ApiError::library)
+    resume(&session.client, SOCKET_TIMEOUT).await
 }
 
+async fn resume(client: &Client, timeout: Duration) -> ApiResult<()> {
+    if client.shutdown_signal().is_fired() {
+        return Err(ApiError::library(ConnectError::Shutdown));
+    }
+    if client.is_socket_connected() && !client.is_paused() {
+        return Err(ApiError::library(ConnectError::AlreadyConnected));
+    }
+    client.resume();
+    client
+        .wait_for_socket_ready(timeout)
+        .await
+        .map_err(ApiError::source_chain)
+}
+
+/// Drop the connection and stay offline until `connect`. (`shutdown` would end
+/// the client for good.)
 #[tauri::command]
 pub async fn disconnect(session_id: Option<String>, mgr: Mgr<'_>) -> ApiResult<()> {
     let (_, session) = mgr.session(session_id).await?;
-    session.client.disconnect().await;
+    session.client.pause().await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn auth_logout(session_id: Option<String>, mgr: Mgr<'_>) -> ApiResult<()> {
     let (_, session) = mgr.session(session_id).await?;
-    session.client.logout().await.map_err(ApiError::library)
+    // Best effort, as it always was: the local session ends even when the
+    // server can't be told, and `wa://auth/logged-out` still fires.
+    let report = session.client.logout().await;
+    log::info!("logout: {report:?}");
+    Ok(())
 }
 
 /// Hard-reset the on-disk session: delete the SQLite db (regenerating the device
@@ -97,4 +133,54 @@ pub async fn reset_session(session_id: Option<String>, mgr: Mgr<'_>) -> ApiResul
     let id = SessionManager::resolve_id(session_id);
     mgr.reset(&id).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whatsapp_rust::prelude::{Bot, SqliteStore};
+
+    /// An unpaired client that is never run, so it never dials out.
+    async fn offline_bot(name: &str) -> Bot {
+        // The library can't snapshot an in-memory database, so use a file.
+        let db = std::env::temp_dir().join(format!("wa-auth-{name}-{}.db", std::process::id()));
+        for suffix in ["", "-shm", "-wal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        let store = SqliteStore::open(&db.to_string_lossy()).await.unwrap();
+        Bot::builder().with_backend(store).build().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_of_an_unpaired_client() {
+        let bot = offline_bot("status").await;
+        let dto = status("s".into(), &bot.client());
+        assert_eq!(
+            serde_json::to_value(dto).unwrap(),
+            serde_json::json!({
+                "sessionId": "s",
+                "loggedIn": false,
+                "connected": false,
+                "jid": null,
+                "lid": null,
+                "registered": false,
+                "pushName": null,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_resumes_a_paused_client_and_refuses_a_shut_down_one() {
+        let bot = offline_bot("connect").await;
+        let client = bot.client();
+        client.pause().await;
+        assert!(client.is_paused());
+        // No run loop here, so the socket never comes up.
+        assert!(resume(&client, Duration::from_millis(10)).await.is_err());
+        assert!(!client.is_paused());
+
+        let _ = client.shutdown().await;
+        let error = resume(&client, Duration::from_secs(30)).await.unwrap_err();
+        assert_eq!(error.to_string(), ConnectError::Shutdown.to_string());
+    }
 }

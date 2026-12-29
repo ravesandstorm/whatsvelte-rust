@@ -12,18 +12,18 @@ pub(super) fn outgoing(event: &Event) -> Option<Outgoing> {
         // Flatten pairing events to the documented {code, timeoutSecs} shape
         // (otherwise they serialize externally-tagged and the UI can't read
         // `payload.code`).
-        Event::PairingQrCode { code, timeout } => {
+        Event::PairingQrCode(pairing) => {
             return Some(Outgoing::new(
                 "wa://auth/qr",
                 "PairingQrCode",
-                json!({ "code": code, "timeoutSecs": timeout.as_secs() }),
+                json!({ "code": pairing.code, "timeoutSecs": pairing.timeout.as_secs() }),
             ));
         }
-        Event::PairingCode { code, timeout } => {
+        Event::PairingCode(pairing) => {
             return Some(Outgoing::new(
                 "wa://auth/pair-code",
                 "PairingCode",
-                json!({ "code": code, "timeoutSecs": timeout.as_secs() }),
+                json!({ "code": pairing.code, "timeoutSecs": pairing.timeout.as_secs() }),
             ));
         }
         Event::PairSuccess(_) => "wa://auth/paired",
@@ -36,4 +36,43 @@ pub(super) fn outgoing(event: &Event) -> Option<Outgoing> {
         _ => return None,
     };
     Some(Outgoing::raw(topic, event))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use whatsapp_rust::wacore::types::events::{Connected, PairingCode, PairingQrCode};
+
+    #[test]
+    fn pairing_events_keep_the_flat_shape() {
+        let qr = Event::PairingQrCode(
+            PairingQrCode::builder()
+                .code("qr".into())
+                .timeout(Duration::from_secs(60))
+                .build(),
+        );
+        let pair = Event::PairingCode(
+            PairingCode::builder()
+                .code("ABCD1234".into())
+                .timeout(Duration::from_secs(180))
+                .build(),
+        );
+        for (event, topic, kind, code, secs) in [
+            (qr, "wa://auth/qr", "PairingQrCode", "qr", 60),
+            (pair, "wa://auth/pair-code", "PairingCode", "ABCD1234", 180),
+        ] {
+            let out = outgoing(&event).unwrap();
+            assert_eq!((out.topic, out.kind.as_str()), (topic, kind));
+            assert_eq!(out.payload, json!({ "code": code, "timeoutSecs": secs }));
+        }
+    }
+
+    #[test]
+    fn connection_events_go_to_the_state_topic() {
+        let event = Event::Connected(Connected::builder().build());
+        let out = outgoing(&event).unwrap();
+        assert_eq!((out.topic, out.kind.as_str()), ("wa://conn/state", "Connected"));
+    }
 }
