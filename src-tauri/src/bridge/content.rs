@@ -3,6 +3,8 @@
 //! Pure functions with no knowledge of how the message arrived, so live messages
 //! (`messages.rs`) and history (`history.rs`) render identically.
 
+use std::sync::OnceLock;
+
 use base64::Engine;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -26,49 +28,48 @@ pub(super) fn album_parent_of(msg: &wa::Message) -> Option<String> {
     while let Some(m) = cur {
         let assoc = m
             .message_context_info
-            .as_ref()
-            .and_then(|c| c.message_association.as_ref());
+            .as_option()
+            .and_then(|c| c.message_association.as_option());
         if let Some(a) = assoc
-            && a.association_type == Some(AssociationType::MediaAlbum as i32)
-            && let Some(id) = a.parent_message_key.as_ref().and_then(|k| k.id.clone())
+            && a.association_type == Some(AssociationType::MEDIA_ALBUM)
+            && let Some(id) = a.parent_message_key.as_option().and_then(|k| k.id.clone())
         {
             return Some(id);
         }
         cur = m
             .device_sent_message
-            .as_ref()
-            .and_then(|d| d.message.as_deref())
+            .as_option()
+            .and_then(|d| d.message.as_option())
             .or_else(|| {
                 m.associated_child_message
-                    .as_ref()
-                    .and_then(|f| f.message.as_deref())
+                    .as_option()
+                    .and_then(|f| f.message.as_option())
             });
     }
     None
 }
 
-/// Peel the FutureProof wrappers `get_base_message()` doesn't, so content nested
-/// in them (group-mention links, spoilers, bot/status wrappers, lottie stickers)
-/// classifies by its inner payload instead of falling through to "[other]".
+/// The payload to render: `get_base_message()` peels every chat wrapper. It also
+/// peels poll-option images and event covers, which are attachments of another
+/// message rather than chat messages, so those read as empty and stay hidden.
 fn unwrap_wrappers(msg: &wa::Message) -> &wa::Message {
-    let mut cur = msg.get_base_message();
-    loop {
-        let next = cur
-            .group_mentioned_message
-            .as_ref()
-            .or(cur.bot_invoke_message.as_ref())
-            .or(cur.bot_forwarded_message.as_ref())
-            .or(cur.status_mention_message.as_ref())
-            .or(cur.group_status_mention_message.as_ref())
-            .or(cur.associated_child_message.as_ref())
-            .or(cur.lottie_sticker_message.as_ref())
-            .or(cur.spoiler_message.as_ref())
-            .and_then(|m| m.message.as_deref());
-        match next {
-            Some(inner) => cur = inner.get_base_message(),
-            None => return cur,
+    static EMPTY: OnceLock<wa::Message> = OnceLock::new();
+    let mut cur = Some(msg);
+    while let Some(m) = cur {
+        if m.poll_creation_option_image_message.is_set() || m.event_cover_image.is_set() {
+            return EMPTY.get_or_init(Default::default);
         }
+        cur = m
+            .device_sent_message
+            .as_option()
+            .and_then(|d| d.message.as_option())
+            .or_else(|| {
+                m.ephemeral_message
+                    .as_option()
+                    .and_then(|f| f.message.as_option())
+            });
     }
+    msg.get_base_message()
 }
 
 pub(super) fn text_of(msg: &wa::Message) -> Option<String> {
@@ -84,41 +85,41 @@ pub(super) fn text_of(msg: &wa::Message) -> Option<String> {
 
 pub(super) fn classify(msg: &wa::Message) -> String {
     let b = unwrap_wrappers(msg);
-    let k = if b.conversation.is_some() || b.extended_text_message.is_some() {
+    let k = if b.conversation.is_some() || b.extended_text_message.is_set() {
         "text"
-    } else if b.image_message.is_some() {
+    } else if b.image_message.is_set() {
         "image"
-    } else if b.video_message.is_some() || b.ptv_message.is_some() {
+    } else if b.video_message.is_set() || b.ptv_message.is_set() {
         "video"
-    } else if b.audio_message.is_some() {
+    } else if b.audio_message.is_set() {
         "audio"
-    } else if b.document_message.is_some() {
+    } else if b.document_message.is_set() {
         "document"
-    } else if b.sticker_message.is_some() {
+    } else if b.sticker_message.is_set() {
         "sticker"
-    } else if b.buttons_message.is_some() || b.buttons_response_message.is_some() {
+    } else if b.buttons_message.is_set() || b.buttons_response_message.is_set() {
         "buttons"
-    } else if b.list_message.is_some() || b.list_response_message.is_some() {
+    } else if b.list_message.is_set() || b.list_response_message.is_set() {
         "list"
-    } else if b.interactive_message.is_some() || b.interactive_response_message.is_some() {
+    } else if b.interactive_message.is_set() || b.interactive_response_message.is_set() {
         "interactive"
-    } else if b.template_message.is_some()
-        || b.template_button_reply_message.is_some()
-        || b.highly_structured_message.is_some()
+    } else if b.template_message.is_set()
+        || b.template_button_reply_message.is_set()
+        || b.highly_structured_message.is_set()
     {
         "template"
-    } else if b.poll_creation_message.is_some()
-        || b.poll_creation_message_v2.is_some()
-        || b.poll_creation_message_v3.is_some()
+    } else if b.poll_creation_message.is_set()
+        || b.poll_creation_message_v2.is_set()
+        || b.poll_creation_message_v3.is_set()
     {
         "poll"
-    } else if b.order_message.is_some() {
+    } else if b.order_message.is_set() {
         "order"
-    } else if b.product_message.is_some() {
+    } else if b.product_message.is_set() {
         "product"
-    } else if b.contact_message.is_some() {
+    } else if b.contact_message.is_set() {
         "contact"
-    } else if b.location_message.is_some() {
+    } else if b.location_message.is_set() {
         "location"
     } else {
         "other"
@@ -131,7 +132,7 @@ pub(super) fn classify(msg: &wa::Message) -> String {
 /// encoded as `•` bullet lines so the bubble can render them verbatim.
 fn structured_text(b: &wa::Message) -> Option<String> {
     // Buttons: prompt (+ footer).
-    if let Some(m) = b.buttons_message.as_ref() {
+    if let Some(m) = b.buttons_message.as_option() {
         let mut parts: Vec<String> = Vec::new();
         if let Some(t) = m.content_text.clone() {
             parts.push(t);
@@ -143,7 +144,7 @@ fn structured_text(b: &wa::Message) -> Option<String> {
             return Some(parts.join("\n"));
         }
     }
-    if let Some(m) = b.buttons_response_message.as_ref() {
+    if let Some(m) = b.buttons_response_message.as_option() {
         match &m.response {
             Some(wa::message::buttons_response_message::Response::SelectedDisplayText(t)) => {
                 return Some(t.clone());
@@ -156,7 +157,7 @@ fn structured_text(b: &wa::Message) -> Option<String> {
         }
     }
     // List: title / description + row choices.
-    if let Some(m) = b.list_message.as_ref() {
+    if let Some(m) = b.list_message.as_option() {
         let mut parts: Vec<String> = Vec::new();
         if let Some(t) = m.title.clone() {
             parts.push(t);
@@ -173,37 +174,37 @@ fn structured_text(b: &wa::Message) -> Option<String> {
             return Some(parts.join("\n"));
         }
     }
-    if let Some(m) = b.list_response_message.as_ref() {
+    if let Some(m) = b.list_response_message.as_option() {
         if let Some(t) = m.title.clone() {
             return Some(t);
         }
     }
     // Interactive (native flow / carousel): header title + body + footer.
-    if let Some(m) = b.interactive_message.as_ref() {
+    if let Some(m) = b.interactive_message.as_option() {
         let mut parts: Vec<String> = Vec::new();
-        if let Some(t) = m.header.as_deref().and_then(|h| h.title.clone()) {
+        if let Some(t) = m.header.as_option().and_then(|h| h.title.clone()) {
             parts.push(t);
         }
-        if let Some(t) = m.body.as_ref().and_then(|x| x.text.clone()) {
+        if let Some(t) = m.body.as_option().and_then(|x| x.text.clone()) {
             parts.push(t);
         }
-        if let Some(t) = m.footer.as_deref().and_then(|f| f.text.clone()) {
+        if let Some(t) = m.footer.as_option().and_then(|f| f.text.clone()) {
             parts.push(t);
         }
         if !parts.is_empty() {
             return Some(parts.join("\n"));
         }
     }
-    if let Some(m) = b.interactive_response_message.as_ref() {
-        if let Some(t) = m.body.as_ref().and_then(|x| x.text.clone()) {
+    if let Some(m) = b.interactive_response_message.as_option() {
+        if let Some(t) = m.body.as_option().and_then(|x| x.text.clone()) {
             return Some(t);
         }
     }
     // Template (pre-approved business): hydrated title + content + footer.
     if let Some(ht) = b
         .template_message
-        .as_ref()
-        .and_then(|m| m.hydrated_template.as_deref())
+        .as_option()
+        .and_then(|m| m.hydrated_template.as_option())
     {
         let mut parts: Vec<String> = Vec::new();
         if let Some(wa::message::template_message::hydrated_four_row_template::Title::HydratedTitleText(t)) =
@@ -221,16 +222,16 @@ fn structured_text(b: &wa::Message) -> Option<String> {
             return Some(parts.join("\n"));
         }
     }
-    if let Some(m) = b.template_button_reply_message.as_ref() {
+    if let Some(m) = b.template_button_reply_message.as_option() {
         if let Some(t) = m.selected_display_text.clone() {
             return Some(t);
         }
     }
-    if let Some(m) = b.highly_structured_message.as_ref() {
+    if let Some(m) = b.highly_structured_message.as_option() {
         if let Some(t) = m
             .hydrated_hsm
-            .as_deref()
-            .and_then(|t| t.hydrated_template.as_deref())
+            .as_option()
+            .and_then(|t| t.hydrated_template.as_option())
             .and_then(|ht| ht.hydrated_content_text.clone())
         {
             return Some(t);
@@ -242,9 +243,9 @@ fn structured_text(b: &wa::Message) -> Option<String> {
     // Poll: question + options (any protocol version).
     let poll = b
         .poll_creation_message
-        .as_deref()
-        .or(b.poll_creation_message_v2.as_deref())
-        .or(b.poll_creation_message_v3.as_deref());
+        .as_option()
+        .or(b.poll_creation_message_v2.as_option())
+        .or(b.poll_creation_message_v3.as_option());
     if let Some(p) = poll {
         let mut parts: Vec<String> = Vec::new();
         if let Some(t) = p.name.clone() {
@@ -260,16 +261,16 @@ fn structured_text(b: &wa::Message) -> Option<String> {
         }
     }
     // Order.
-    if let Some(m) = b.order_message.as_ref() {
+    if let Some(m) = b.order_message.as_option() {
         if let Some(t) = m.order_title.clone().or_else(|| m.message.clone()) {
             return Some(t);
         }
     }
     // Product catalog item.
-    if let Some(m) = b.product_message.as_ref() {
+    if let Some(m) = b.product_message.as_option() {
         if let Some(t) = m
             .product
-            .as_deref()
+            .as_option()
             .and_then(|p| p.title.clone())
             .or_else(|| m.body.clone())
         {
@@ -277,13 +278,13 @@ fn structured_text(b: &wa::Message) -> Option<String> {
         }
     }
     // Shared contact.
-    if let Some(m) = b.contact_message.as_ref() {
+    if let Some(m) = b.contact_message.as_option() {
         if let Some(t) = m.display_name.clone() {
             return Some(t);
         }
     }
     // Location.
-    if let Some(m) = b.location_message.as_ref() {
+    if let Some(m) = b.location_message.as_option() {
         return Some(m.name.clone().or_else(|| m.address.clone()).unwrap_or_else(|| {
             format!(
                 "{:.5}, {:.5}",
@@ -319,7 +320,7 @@ pub(super) fn media_dto(msg: &wa::Message) -> Option<MediaDto> {
         })
     };
 
-    if let Some(m) = b.image_message.as_ref() {
+    if let Some(m) = b.image_message.as_option() {
         let d = descriptor(&m.direct_path, &m.media_key, &m.file_sha256, &m.file_enc_sha256, m.file_length, "image")?;
         return Some(MediaDto {
             kind: "image".into(),
@@ -332,7 +333,7 @@ pub(super) fn media_dto(msg: &wa::Message) -> Option<MediaDto> {
             descriptor: d,
         });
     }
-    if let Some(m) = b.video_message.as_ref() {
+    if let Some(m) = b.video_message.as_option() {
         let d = descriptor(&m.direct_path, &m.media_key, &m.file_sha256, &m.file_enc_sha256, m.file_length, "video")?;
         return Some(MediaDto {
             kind: "video".into(),
@@ -345,7 +346,7 @@ pub(super) fn media_dto(msg: &wa::Message) -> Option<MediaDto> {
             descriptor: d,
         });
     }
-    if let Some(m) = b.ptv_message.as_ref() {
+    if let Some(m) = b.ptv_message.as_option() {
         let d = descriptor(&m.direct_path, &m.media_key, &m.file_sha256, &m.file_enc_sha256, m.file_length, "video")?;
         return Some(MediaDto {
             kind: "video".into(),
@@ -358,7 +359,7 @@ pub(super) fn media_dto(msg: &wa::Message) -> Option<MediaDto> {
             descriptor: d,
         });
     }
-    if let Some(m) = b.audio_message.as_ref() {
+    if let Some(m) = b.audio_message.as_option() {
         let d = descriptor(&m.direct_path, &m.media_key, &m.file_sha256, &m.file_enc_sha256, m.file_length, "audio")?;
         return Some(MediaDto {
             kind: "audio".into(),
@@ -371,7 +372,7 @@ pub(super) fn media_dto(msg: &wa::Message) -> Option<MediaDto> {
             descriptor: d,
         });
     }
-    if let Some(m) = b.document_message.as_ref() {
+    if let Some(m) = b.document_message.as_option() {
         let d = descriptor(&m.direct_path, &m.media_key, &m.file_sha256, &m.file_enc_sha256, m.file_length, "document")?;
         return Some(MediaDto {
             kind: "document".into(),
@@ -384,7 +385,7 @@ pub(super) fn media_dto(msg: &wa::Message) -> Option<MediaDto> {
             descriptor: d,
         });
     }
-    if let Some(m) = b.sticker_message.as_ref() {
+    if let Some(m) = b.sticker_message.as_option() {
         let d = descriptor(&m.direct_path, &m.media_key, &m.file_sha256, &m.file_enc_sha256, m.file_length, "sticker")?;
         return Some(MediaDto {
             kind: "sticker".into(),
@@ -405,7 +406,7 @@ fn context_info_of(base: &wa::Message) -> Option<&wa::ContextInfo> {
     macro_rules! first_ci {
         ($($f:ident),+ $(,)?) => {
             $(
-                if let Some(c) = base.$f.as_ref().and_then(|m| m.context_info.as_deref()) {
+                if let Some(c) = base.$f.as_option().and_then(|m| m.context_info.as_option()) {
                     return Some(c);
                 }
             )+
@@ -426,7 +427,7 @@ fn context_info_of(base: &wa::Message) -> Option<&wa::ContextInfo> {
 pub(super) fn quoted_dto(msg: &wa::Message) -> Option<QuotedDto> {
     let ci = context_info_of(msg.get_base_message())?;
     let id = ci.stanza_id.clone()?; // a real reply always references a stanza
-    let qm = ci.quoted_message.as_deref();
+    let qm = ci.quoted_message.as_option();
     let (text, kind, thumbnail) = match qm {
         Some(m) => (text_of(m), classify(m), thumbnail_b64(m)),
         None => (None, "other".to_string(), None),
@@ -444,10 +445,10 @@ pub(super) fn thumbnail_b64(msg: &wa::Message) -> Option<String> {
     let b = unwrap_wrappers(msg);
     let bytes = b
         .image_message
-        .as_ref()
+        .as_option()
         .and_then(|m| m.jpeg_thumbnail.as_ref())
-        .or_else(|| b.video_message.as_ref().and_then(|m| m.jpeg_thumbnail.as_ref()))
-        .or_else(|| b.ptv_message.as_ref().and_then(|m| m.jpeg_thumbnail.as_ref()))
-        .or_else(|| b.extended_text_message.as_ref().and_then(|m| m.jpeg_thumbnail.as_ref()))?;
+        .or_else(|| b.video_message.as_option().and_then(|m| m.jpeg_thumbnail.as_ref()))
+        .or_else(|| b.ptv_message.as_option().and_then(|m| m.jpeg_thumbnail.as_ref()))
+        .or_else(|| b.extended_text_message.as_option().and_then(|m| m.jpeg_thumbnail.as_ref()))?;
     Some(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
