@@ -2,8 +2,9 @@
 
 > Companion to [`ARCHITECTURE.md`](./ARCHITECTURE.md). This document records what
 > the Phase 2 frontend *is*, how its data flows, and what remains. Phase 2 is
-> split into **Part A** (the MVP — shipped) and **Part B** (the rich WhatsApp
-> object model — planned).
+> split into **Part A** (the MVP) and **Part B** (the rich WhatsApp object model).
+> **Part C** (sending media) is Phase 3 of the roadmap. All three are shipped;
+> later phases are listed in [`ARCHITECTURE.md`](./ARCHITECTURE.md#6-phased-plan).
 
 ---
 
@@ -38,7 +39,6 @@ into clean DTOs, (2) reconstruct chats/messages in reactive Svelte stores, and
 App
 ├── PairingScreen                 (!loggedIn)
 │   ├── QrCanvas                  offline QR render of the ref string (qrcode lib)
-│   ├── PairCodeForm              phone + optional custom code → auth_start_pair_code
 │   └── ConnectionStatus
 └── MainLayout                    (loggedIn) — CSS grid 340px | 1fr
     ├── ChatList
@@ -51,7 +51,8 @@ App
 ```
 
 ### A.3 IPC surface used (`lib/ipc.ts`)
-Commands: `auth_status`, `auth_start_qr`, `auth_start_pair_code`, `connect`,
+Commands: `auth_status`, `auth_start_qr`, `auth_start_pair_code` (no longer used
+by the UI since the pair-code form was removed), `connect`,
 `disconnect`, `auth_logout`, `send_text`, `mark_read`, `get_contact`,
 `get_profile_picture_url`.
 Events (`wa://` envelope `{sessionId, kind, payload}`): `wa://auth/qr`,
@@ -100,6 +101,10 @@ Because `HistorySync` fires only at pairing, a plain relaunch has no events to
 rebuild from. The event-derived projection is mirrored to the webview's
 **IndexedDB** (`whatsvelte` db: `chats`, `messages`, `meta` stores) and
 rehydrated on boot. No backend / SQLite change.
+
+> **Changed in Phase 6:** messages now live in a `msgs` store with one record per
+> message. Boot loads only the chat rows plus the newest message per chat, and
+> older messages are paged in from IndexedDB on scroll-up.
 
 Key properties:
 - **Stores every chat and every message — no cap.** RAM is bounded only on the
@@ -248,13 +253,13 @@ New IPC added in Part B:
 
 ---
 
-## Part C — Sending media 📤 ⏳ planned
-Part B handled receiving/parsing media; the composer is still text-only. Part C
-adds the send path — a clean mirror of the download path, since `whatsapp-rust`
-already exposes `Client::upload()` + `media::*_message()` builders +
-`send_message()`. The backend gains one `send_media` command; the frontend does
-file selection, compression, thumbnailing, and recording. Built in three
-incremental stages (C.1 → C.3), each independently shippable.
+## Part C — Sending media 📤 ✅ delivered (Phase 3)
+Part B handled receiving/parsing media. Part C added the send path — a clean
+mirror of the download path, since `whatsapp-rust` already exposes
+`Client::upload()` + `media::*_message()` builders + `send_message()`. The
+backend gained one `send_media` command; the frontend does file selection,
+compression, thumbnailing, and recording. Built in three incremental stages
+(C.1 → C.3). **Not covered:** sending stickers.
 
 ### C.1 Core send + images
 - `send_media(jid, path, mediaType, options)` mirrors `download_media`: it reads
@@ -266,7 +271,7 @@ incremental stages (C.1 → C.3), each independently shippable.
   pastes, recordings) are written to a temp file via the fs plugin first, and the
   frontend deletes that temp file once the send resolves.
 - Image **compression** is canvas-based (standard: max edge ~1600px, JPEG q≈0.75;
-  **HD** toggle keeps resolution at q≈0.9) — no heavy libraries. A small JPEG
+  **HD** toggle: max edge ~3000px, q≈0.92) — no heavy libraries. A small JPEG
   `jpegThumbnail` is generated for the inline preview.
 - `AttachMenu` (📎) + `MediaPreview` (caption + HD toggle) in the composer, plus a
   composer **paste handler** for clipboard images.

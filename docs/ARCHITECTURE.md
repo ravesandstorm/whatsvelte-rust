@@ -1,7 +1,6 @@
 # Whatsvelte-Rust — Architecture & Process
 
-> Status: **Phase 2 complete** (2A — MVP texting client; 2B — rich object model:
-> media, stickers, reactions, edits/deletes, receipts, settings, LID↔PN). This
+> Status: **Phases 1–7 complete** (as of v2.0.0; see [Phased plan](#6-phased-plan)). This
 > document is the source of truth for *how* the project is structured and *why*.
 > It supersedes the original "axum server" framing — see
 > [Architecture decision](#architecture-decision).
@@ -150,16 +149,15 @@ one, not bolted on at the end).
 - Scaffold `src-tauri/`: depend on `whatsapp-rust`, boot a `BotHandle` in app
   state, bridge the event stream to `app.emit`, expose a first slice of commands
   (connect, get status, send message) and events (QR, message, connection).
-- Outcome: `tauri dev` (or `make server`) launches, the app boots the client,
+- Outcome: `tauri dev` (or `make run`) launches, the app boots the client,
   surfaces a QR code to pair, and round-trips a sent/received message — verified
   with a throwaway UI/log before the real frontend exists.
 
-### Phase 2 — Frontend
+### Phase 2 — Frontend  ✅ done
 
-Phase 2 is split into two parts. **Part A** (the MVP: a usable, persistent
-texting client) is **done**. **Part B** (the richer WhatsApp object model:
-media, stickers, receipts, settings, edits/deletes, …) is **planned** and
-tracked here so the data model added in Part A anticipates it.
+Phase 2 is split into two parts, both **done**: **Part A** (the MVP: a usable,
+persistent texting client) and **Part B** (the richer WhatsApp object model:
+media, stickers, receipts, settings, edits/deletes, …).
 
 Full detail lives in [`phase-2-frontend.md`](./phase-2-frontend.md).
 
@@ -167,8 +165,8 @@ Full detail lives in [`phase-2-frontend.md`](./phase-2-frontend.md).
 - Svelte 5 + Vite + TS SPA in `svelte-frontend/`, wired to Phase 1
   commands/events via `@tauri-apps/api`. `tauri dev` drives Vite via
   `beforeDevCommand` (devUrl `:5173`).
-- Pairing screen with **offline** QR (the `qrcode` lib on a canvas) + pair-code
-  form; two-pane WhatsApp layout (chat list, conversation, composer); message
+- Pairing screen with **offline** QR (the `qrcode` lib on a canvas; the original
+  pair-code form was later removed); two-pane WhatsApp layout (chat list, conversation, composer); message
   bubbles with fromMe distinction and inline image thumbnails; lazy contact
   names/avatars.
 - Data is event-driven: the backend has no message DB, so the chat list/messages
@@ -226,24 +224,50 @@ The asset protocol needs the `protocol-asset` Cargo feature + an `assetProtocol`
 scope in `tauri.conf.json`; new event-derived fields persist automatically since
 IndexedDB stores the whole chat/message objects.
 
-### Phase 3 — Testing
-- Rust: command-layer unit/integration tests; reuse the library's existing
-  e2e/mock-server harness for protocol paths.
-- Frontend: component tests + an end-to-end pass against a real linked test
-  account.
+### Phase 3 — Media sending  ✅ done
+- `send_media` command: reads the file from a path, uploads it, and sends it.
+- Frontend file selection, image compression, thumbnails, and voice / video /
+  photo capture.
+- Full detail lives in [`phase-2-frontend.md`](./phase-2-frontend.md) §"Part C".
 
-### Phase 4 — Packaging
-- `tauri build` → single signed executable per platform.
-- Bundle config, app icons, auto-update story, DB location in the OS app-data
-  dir.
+### Phase 4 — Packaging & CI/CD  ✅ done (first tagged as v0.2.2)
+- A version tag builds and publishes Windows, macOS and Linux bundles through
+  GitHub Actions; release scripts bump, tag and push the version.
+- Bundle config, app icons, DB location in the OS app-data dir (release builds).
+- Gaps: the macOS build is only ad-hoc signed (not notarized), and there is no
+  auto-update.
+
+### Phase 5 — Messaging & UX polish  ✅ done (v1.0.0 – v1.2.1)
+- Right-click menu (reply, edit, delete), with delete for me / for everyone
+  synced across devices.
+- Drafts, clickable links, media previews in quoted replies, KLIPY GIF picker.
+- ARM64 Windows builds.
+
+### Phase 6 — Memory, security & reliability  ✅ done (v1.3.0 – v1.4.0)
+- One IndexedDB record per message; only recent messages stay in memory and
+  older ones are paged in on demand.
+- History sync decoded one conversation at a time; media streamed to disk with
+  capped concurrency.
+- Content security policy and a narrower fs scope.
+- Photo/video albums; GIFs sent as looping MP4s.
+- Frontend unit tests (Vitest) and 32-bit Windows builds. Gap: no component or
+  automated end-to-end tests yet.
+
+### Phase 7 — Smoother chats & accurate read state  ✅ done (v1.5.0 – v2.0.0)
+- Smooth mouse-wheel scrolling; cursor-centred zoom in the media viewer.
+- Mock modes (`make mock`, `make mock-web`) to work without a WhatsApp
+  connection.
+- Reworked unread tracking with a persisted receipt outbox, so each read receipt
+  is sent at most once.
+
+What's next is tracked in the [README](../README.md#whats-next).
 
 ## 7. Dev workflow (target)
 
 ```bash
-make server     # → tauri dev  (compiles backend, runs Vite, hot-connects)
+make run        # → tauri dev  (compiles backend, runs Vite, hot-connects)
 make frontend   # → vite dev   (UI-only iteration, if ever needed standalone)
 make build      # → tauri build (Phase 4)
 ```
 
-`MakeFile` currently only echoes placeholders; it will be filled in during the
-Phase 1 scaffold.
+Run `make help` for the full list of targets.
