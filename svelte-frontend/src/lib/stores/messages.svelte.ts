@@ -61,6 +61,7 @@ export function protoParticipant(m: UiMessage): string | null {
 
 import { chats, chatUi } from "./chats.svelte";
 import { forgetUnread } from "./read.svelte";
+import { showToast } from "./toast.svelte";
 
 /** Messages kept in memory for chats that aren't open. */
 export const RESIDENT_TAIL = 20;
@@ -273,10 +274,33 @@ export function confirmOptimistic(jid: string, tempId: string, realId: string) {
   }
   const early = earlyReceipts.get(realId);
   earlyReceipts.delete(realId);
-  const status: MessageStatus = early && STATUS_RANK[early] > STATUS_RANK.sent ? early : "sent";
+  const refused = early === "failed";
+  const status: MessageStatus =
+    early && (refused || STATUS_RANK[early] > STATUS_RANK.sent) ? early : "sent";
   arr[idx] = { ...arr[idx], id: realId, status };
   persistMessage(arr[idx]);
   commit(jid, arr);
+  if (refused) showToast(REFUSED);
+}
+
+const REFUSED = "WhatsApp refused to deliver your message";
+
+/** The server refused a message after the send call had already succeeded.
+ * One that reached somebody (any receipt) stays as it is. */
+export function refuseMessage(id: string) {
+  for (const [jid, arr] of messagesByChat) {
+    const idx = arr.findIndex((m) => m.id === id);
+    if (idx < 0) continue;
+    if (!arr[idx].fromMe || arr[idx].status !== "sent") return;
+    arr[idx] = { ...arr[idx], status: "failed" };
+    persistMessage(arr[idx]);
+    messagesByChat.set(jid, [...arr]);
+    showToast(REFUSED);
+    return;
+  }
+  // Refused before the send call returned; or an edit, reaction or delete,
+  // which has an id of its own that no bubble will ever claim.
+  rememberEarlyReceipt(id, "failed");
 }
 
 /** Mark an optimistic bubble as not sent (the send call failed). It stays in

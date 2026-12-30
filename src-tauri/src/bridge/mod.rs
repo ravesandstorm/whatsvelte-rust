@@ -23,9 +23,13 @@ use async_channel::{Receiver, Sender};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use whatsapp_rust::prelude::{Event, EventKind};
+use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
 use whatsapp_rust::wacore::types::events::{EventHandler, EventInterest};
 
+use crate::dto::GroupNameDto;
+
 mod chat_state;
+mod acks;
 mod connection;
 mod content;
 mod history;
@@ -58,6 +62,7 @@ const FORWARDED: &[EventKind] = &[
     EventKind::ArchiveUpdate,
     EventKind::MarkChatAsReadUpdate,
     EventKind::DeleteMessageForMeUpdate,
+    EventKind::ServerAck,
     EventKind::GroupUpdate,
     EventKind::ContactUpdated,
     EventKind::IncomingCall,
@@ -136,8 +141,14 @@ fn emit(app: &AppHandle, session_id: &str, out: Outgoing) {
 
 pub async fn pump(app: AppHandle, session_id: String, rx: Receiver<Arc<Event>>) {
     log::info!("[{session_id}] event bridge started");
+    let mut acks = acks::Acks::default();
     while let Ok(event) = rx.recv().await {
         match event.as_ref() {
+            Event::ServerAck(ack) => {
+                if let Some(out) = acks.outgoing(ack) {
+                    emit(&app, &session_id, out);
+                }
+            }
             // History sync is large and lazy; it is decoded off-thread and
             // emitted in per-conversation chunks.
             Event::HistorySync(lazy) => history::spawn_history_decode(&app, &session_id, lazy),
@@ -165,6 +176,17 @@ fn convert(event: &Event) -> Vec<Outgoing> {
         | Event::ArchiveUpdate(_)
         | Event::MarkChatAsReadUpdate(_)
         | Event::DeleteMessageForMeUpdate(_) => chat_state::outgoing(event).into_iter().collect(),
+        Event::GroupUpdate(update) => {
+            let renamed = match &*update.action {
+                GroupNotificationAction::Subject { subject, .. } => Some(Outgoing::new(
+                    "wa://group/name",
+                    "GroupName",
+                    GroupNameDto { jid: update.group_jid.to_string(), name: subject.clone() },
+                )),
+                _ => None,
+            };
+            [Outgoing::raw(topic_for(event.kind()), event)].into_iter().chain(renamed).collect()
+        }
         // Not serializable / too noisy for the UI; skip entirely.
         Event::Notification(_) | Event::RawNode(_) => Vec::new(),
         other => vec![
@@ -193,5 +215,10 @@ mod tests {
     #[test]
     fn chat_read_is_forwarded_in_release_builds() {
         assert!(FORWARDED.contains(&EventKind::MarkChatAsReadUpdate));
+    }
+
+    #[test]
+    fn refused_sends_are_forwarded_in_release_builds() {
+        assert!(FORWARDED.contains(&EventKind::ServerAck));
     }
 }
