@@ -119,6 +119,20 @@ export function learnName(jid: string | null | undefined, name: string | null | 
   }
 }
 
+/** Record a name that is authoritative (a group's subject), replacing any other. */
+export function setName(jid: string, name: string) {
+  const key = normalizeJid(jid);
+  nameCache.set(key, name);
+  scheduleSave();
+  const prev = contacts.get(key);
+  contacts.set(key, {
+    name,
+    verifiedName: prev?.verifiedName ?? null,
+    lid: prev?.lid ?? null,
+    pictureUrl: prev?.pictureUrl ?? null,
+  });
+}
+
 /** Fetch once per JID; cache success and failure to avoid repeat lookups.
  * Preserves any already-learned name when the backend has none. */
 export async function ensureContact(jid: string) {

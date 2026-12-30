@@ -115,6 +115,7 @@ pub fn run() {
             commands::set_chat_pinned,
             commands::set_chat_archived,
             commands::list_newsletters,
+            commands::list_groups,
         ])
         .run(context)
         .expect("error while running tauri application");

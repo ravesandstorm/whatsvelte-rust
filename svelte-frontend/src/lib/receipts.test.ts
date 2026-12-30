@@ -45,6 +45,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "auth_status":
         return { loggedIn: true, connected: online, jid: ME, lid: null, registered: true, pushName: "Me" };
       case "list_newsletters":
+      case "list_groups":
         return [];
       case "resolve_jid":
         return { pn: lidMap[a.jid] ?? null, lid: null };

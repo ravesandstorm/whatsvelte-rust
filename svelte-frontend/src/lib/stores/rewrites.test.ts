@@ -27,7 +27,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (cmd === "auth_status") {
       return { loggedIn: true, connected: true, jid: "900@s.whatsapp.net", lid: null, registered: true, pushName: null };
     }
-    if (cmd === "list_newsletters") return [];
+    if (cmd === "list_newsletters" || cmd === "list_groups") return [];
     if (cmd === "resolve_jid") {
       const lid = a.jid.endsWith("@lid") ? a.jid : Object.keys(lids).find((l) => lids[l] === a.jid);
       return lid && lids[lid] ? { pn: lids[lid], lid } : { pn: null, lid: null };

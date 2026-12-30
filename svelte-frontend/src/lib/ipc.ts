@@ -9,6 +9,7 @@ import type {
   ChatDto,
   ContactDto,
   Envelope,
+  GroupNameDto,
   MediaDescriptorDto,
   MediaSendOptions,
   PairCodeDto,
@@ -27,6 +28,8 @@ export const api = {
   disconnect: () => invoke<void>("disconnect", {}),
   /** Channels (newsletters) this account follows — for the Channels section. */
   listNewsletters: () => invoke<ChatDto[]>("list_newsletters", {}),
+  /** Names of every group this account is in. */
+  listGroups: () => invoke<GroupNameDto[]>("list_groups", {}),
   logout: () => invoke<void>("auth_logout", {}),
   resetSession: () => invoke<void>("reset_session", {}),
   sendText: (jid: string, text: string) =>

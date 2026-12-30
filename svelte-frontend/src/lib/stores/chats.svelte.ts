@@ -230,6 +230,15 @@ export function setChatName(jid: string, name: string) {
   }
 }
 
+/** Replace a chat's name (unlike `setChatName`, which only fills in a blank). */
+export function renameChat(jid: string, name: string) {
+  const c = chats.get(jid);
+  if (c && c.name !== name) {
+    chats.set(jid, { ...c, name });
+    schedulePersistChats();
+  }
+}
+
 /** A regular 1:1/group conversation — excludes channels (newsletters), the
  * status feed, and broadcast lists, which aren't 1:1/group chats (the last has
  * no section, so it's simply kept out of the list rather than shown as a raw
