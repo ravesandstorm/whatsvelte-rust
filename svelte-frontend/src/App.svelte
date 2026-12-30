@@ -27,7 +27,7 @@
   <PairingScreen />
 {:else if session.hydrating}
   <LoadingScreen />
-{:else if session.connected || hasChats}
+{:else if session.connected || hasChats || session.ended}
   <MainLayout />
 {:else}
   <LoadingScreen />

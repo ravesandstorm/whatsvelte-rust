@@ -20,6 +20,17 @@ pub struct StatusDto {
     pub registered: bool,
     /// Our own profile name ("username"), once synced.
     pub push_name: Option<String>,
+    /// Why the connection stopped for good, when it has: "banned" | "outdated"
+    /// | "replaced" | "refused" | "stopped". Only a restart reconnects.
+    pub ended: Option<&'static str>,
+}
+
+/// A group's own name, for the groups that have one.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupNameDto {
+    pub jid: String,
+    pub name: String,
 }
 
 #[derive(Debug, Serialize)]

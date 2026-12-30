@@ -10,15 +10,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::json;
 use tauri::Emitter;
 use tokio::sync::Mutex;
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::{ConflictKind, ProtocolTerminalReason, RunCompletionReason};
 use whatsapp_rust::wacore::store::device::{default_history_sync_config, DevicePropsOverride};
-use whatsapp_rust::wacore::types::events::{EventHandler, EventInterest, Subscription};
+use whatsapp_rust::wacore::types::events::{
+    ConnectFailureReason, EventHandler, EventInterest, Subscription,
+};
 
 use crate::bridge;
 use crate::error::{ApiError, ApiResult};
@@ -39,12 +42,24 @@ pub struct Session {
     /// Set before we shut the client down ourselves, so the run loop ending
     /// isn't reported to the UI as a dead QR.
     retired: Arc<AtomicBool>,
+    /// Why the run loop gave up while paired, once it has (see [`ended_code`]).
+    ended: Arc<OnceLock<&'static str>>,
     /// Dropping a subscription unregisters its handler (and ends the event
     /// pump), so they live exactly as long as the session.
     _subscriptions: Vec<Subscription>,
 }
 
 impl Session {
+    /// We are ending this session ourselves: don't report the run loop stopping.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+
+    /// Why the connection stopped for good, if it did.
+    pub fn ended(&self) -> Option<&'static str> {
+        self.ended.get().copied()
+    }
+
     fn take_run_task(&self) -> Option<tauri::async_runtime::JoinHandle<()>> {
         self.run_task
             .lock()
@@ -181,6 +196,8 @@ impl SessionManager {
         let dead_app = self.app.clone();
         let dead_sid = session_id.to_string();
         let dead_client = client.clone();
+        let ended = Arc::new(OnceLock::new());
+        let dead_ended = ended.clone();
         let run_task = tauri::async_runtime::spawn(async move {
             let reason = bot.run().await;
             let paired = dead_client.is_logged_in()
@@ -191,8 +208,17 @@ impl SessionManager {
             if qr_is_dead(dead_retired.load(Ordering::SeqCst), paired) {
                 log::warn!("[{dead_sid}] run loop ended while unpaired ({reason:?}); QR is dead, restart required");
                 emit_dead(&dead_app, &dead_sid);
-            } else {
-                log::info!("[{dead_sid}] run loop ended ({reason:?})");
+                return;
+            }
+            log::info!("[{dead_sid}] run loop ended ({reason:?})");
+            if dead_retired.load(Ordering::SeqCst) {
+                return;
+            }
+            // Paired, yet the library won't reconnect. It sends no
+            // `Disconnected` for this, so the UI would look connected.
+            if let Some(code) = ended_code(&reason) {
+                let _ = dead_ended.set(code);
+                emit_ended(&dead_app, &dead_sid, code);
             }
         });
 
@@ -205,6 +231,7 @@ impl SessionManager {
             run_task: std::sync::Mutex::new(Some(run_task)),
             client,
             retired,
+            ended,
             _subscriptions: subscriptions,
         }))
     }
@@ -239,7 +266,7 @@ fn device_props() -> DevicePropsOverride {
 
 /// Shut a session down for good and wait until its database is closed.
 async fn teardown(session_id: &str, session: Arc<Session>) {
-    session.retired.store(true, Ordering::SeqCst);
+    session.retire();
     // Taken before the last client handles go; it owns neither.
     let released = session.client.store_release();
     let report = session.client.shutdown().await;
@@ -267,6 +294,36 @@ async fn teardown(session_id: &str, session: Arc<Session>) {
 /// Whether the run loop ending means the on-screen QR will never rotate again.
 fn qr_is_dead(retired: bool, paired: bool) -> bool {
     !retired && !paired
+}
+
+/// What to tell the UI when a paired session's run loop ends on its own. `None`
+/// when the library reports it as a logout instead, which has its own event.
+fn ended_code(reason: &RunCompletionReason) -> Option<&'static str> {
+    let RunCompletionReason::AutoReconnectDisabled { protocol_error, .. } = reason else {
+        return Some("stopped");
+    };
+    match protocol_error {
+        None => Some("stopped"),
+        Some(ProtocolTerminalReason::StreamErrorCode(409))
+        | Some(ProtocolTerminalReason::Conflict(ConflictKind::Replaced)) => Some("replaced"),
+        // Every other terminal stream error or conflict is a logout.
+        Some(ProtocolTerminalReason::StreamErrorCode(_) | ProtocolTerminalReason::Conflict(_)) => {
+            None
+        }
+        Some(ProtocolTerminalReason::ConnectFailure(r)) if r.is_logged_out() => None,
+        Some(ProtocolTerminalReason::ConnectFailure(ConnectFailureReason::TempBanned)) => {
+            Some("banned")
+        }
+        Some(ProtocolTerminalReason::ConnectFailure(ConnectFailureReason::ClientOutdated)) => {
+            Some("outdated")
+        }
+        Some(_) => Some("refused"),
+    }
+}
+
+fn emit_ended(app: &tauri::AppHandle, session_id: &str, code: &str) {
+    let envelope = json!({ "sessionId": session_id, "kind": "ConnectionEnded", "payload": { "reason": code } });
+    let _ = app.emit("wa://conn/ended", envelope);
 }
 
 fn emit_dead(app: &tauri::AppHandle, session_id: &str) {
@@ -313,6 +370,37 @@ mod tests {
         assert!(qr_is_dead(false, false));
         assert!(!qr_is_dead(true, false), "a reset is not a dead QR");
         assert!(!qr_is_dead(false, true), "a paired exit is not a dead QR");
+    }
+
+    #[test]
+    fn a_paired_session_that_gives_up_says_why() {
+        use ConnectFailureReason as F;
+        use ProtocolTerminalReason as P;
+        let ended = |protocol_error| {
+            ended_code(&RunCompletionReason::AutoReconnectDisabled {
+                connection: None,
+                connect_error: None,
+                protocol_error,
+            })
+        };
+        for (reason, code) in [
+            (P::ConnectFailure(F::TempBanned), Some("banned")),
+            (P::ConnectFailure(F::ClientOutdated), Some("outdated")),
+            (P::ConnectFailure(F::BadUserAgent), Some("refused")),
+            (P::InvalidPrimaryIdentity, Some("refused")),
+            (P::StreamErrorCode(409), Some("replaced")),
+            (P::Conflict(ConflictKind::Replaced), Some("replaced")),
+            // Reported as a logout instead.
+            (P::ConnectFailure(F::LoggedOut), None),
+            (P::ConnectFailure(F::AccountLocked), None),
+            (P::StreamErrorCode(401), None),
+            (P::StreamErrorCode(516), None),
+            (P::Conflict(ConflictKind::DeviceRemoved), None),
+        ] {
+            assert_eq!(ended(Some(reason)), code, "{reason:?}");
+        }
+        assert_eq!(ended(None), Some("stopped"));
+        assert_eq!(ended_code(&RunCompletionReason::Stopped), Some("stopped"));
     }
 
     #[tokio::test]
@@ -367,6 +455,7 @@ mod tests {
             run_task: std::sync::Mutex::new(Some(run_task)),
             client,
             retired: retired.clone(),
+            ended: Arc::default(),
             _subscriptions: subscriptions,
         });
 

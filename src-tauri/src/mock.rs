@@ -28,8 +28,8 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::dto::{
-    ChatDto, ContactDto, HistoryDto, MessageDto, PairCodeDto, QuotedDto, ReceiptDto, ResolveJidDto,
-    SendResultDto, StatusDto,
+    ChatDto, ContactDto, GroupNameDto, HistoryDto, MessageDto, PairCodeDto, QuotedDto, ReceiptDto,
+    ResolveJidDto, SendResultDto, StatusDto,
 };
 use crate::error::{ApiError, ApiResult};
 
@@ -277,6 +277,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         set_chat_pinned,
         set_chat_archived,
         list_newsletters,
+        list_groups,
         mock_eval_result,
         mock_incoming,
         mock_history,
@@ -479,6 +480,7 @@ fn auth_status(app: AppHandle) -> ApiResult<StatusDto> {
         lid: None,
         registered: true,
         push_name: Some("Me (mock)".into()),
+        ended: None,
     })
 }
 
@@ -539,6 +541,11 @@ fn get_profile_picture_url() -> ApiResult<Option<String>> {
 
 #[tauri::command]
 fn list_newsletters() -> ApiResult<Vec<ChatDto>> {
+    Ok(vec![])
+}
+
+#[tauri::command]
+fn list_groups() -> ApiResult<Vec<GroupNameDto>> {
     Ok(vec![])
 }
 

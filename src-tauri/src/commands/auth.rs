@@ -20,10 +20,10 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 #[tauri::command]
 pub async fn auth_status(session_id: Option<String>, mgr: Mgr<'_>) -> ApiResult<StatusDto> {
     let (id, session) = mgr.session(session_id).await?;
-    Ok(status(id, &session.client))
+    Ok(status(id, &session.client, session.ended()))
 }
 
-fn status(session_id: String, client: &Client) -> StatusDto {
+fn status(session_id: String, client: &Client, ended: Option<&'static str>) -> StatusDto {
     let device = client.persistence_manager().get_device_snapshot();
     let push_name = device.push_name.clone();
     StatusDto {
@@ -38,6 +38,7 @@ fn status(session_id: String, client: &Client) -> StatusDto {
         } else {
             Some(push_name.to_string())
         },
+        ended,
     }
 }
 
@@ -118,6 +119,7 @@ pub async fn disconnect(session_id: Option<String>, mgr: Mgr<'_>) -> ApiResult<(
 #[tauri::command]
 pub async fn auth_logout(session_id: Option<String>, mgr: Mgr<'_>) -> ApiResult<()> {
     let (_, session) = mgr.session(session_id).await?;
+    session.retire();
     // Best effort, as it always was: the local session ends even when the
     // server can't be told, and `wa://auth/logged-out` still fires.
     let report = session.client.logout().await;
@@ -154,7 +156,7 @@ mod tests {
     #[tokio::test]
     async fn status_of_an_unpaired_client() {
         let bot = offline_bot("status").await;
-        let dto = status("s".into(), &bot.client());
+        let dto = status("s".into(), &bot.client(), None);
         assert_eq!(
             serde_json::to_value(dto).unwrap(),
             serde_json::json!({
@@ -165,6 +167,7 @@ mod tests {
                 "lid": null,
                 "registered": false,
                 "pushName": null,
+                "ended": null,
             })
         );
     }

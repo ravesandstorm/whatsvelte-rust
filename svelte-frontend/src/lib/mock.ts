@@ -118,9 +118,10 @@ export async function installMock(): Promise<void> {
         case "auth_status":
           return {
             sessionId: "default", loggedIn: true, connected: true,
-            jid: ME, lid: null, registered: true, pushName: "Me (mock)",
+            jid: ME, lid: null, registered: true, pushName: "Me (mock)", ended: null,
           };
         case "list_newsletters":
+        case "list_groups":
           return [];
         case "send_text":
         case "send_reply":

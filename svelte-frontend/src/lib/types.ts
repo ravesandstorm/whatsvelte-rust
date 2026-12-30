@@ -8,6 +8,17 @@ export interface StatusDto {
   lid: string | null;
   registered: boolean;
   pushName: string | null;
+  /** Why the connection stopped for good, if it did. */
+  ended: EndedReason | null;
+}
+
+/** Only a restart reconnects after any of these. */
+export type EndedReason = "banned" | "outdated" | "replaced" | "refused" | "stopped";
+
+/** A group's own name. */
+export interface GroupNameDto {
+  jid: string;
+  name: string;
 }
 
 export interface PairCodeDto {

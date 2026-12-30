@@ -1,10 +1,13 @@
 // Connection / auth state. A single reactive object mutated from events.ts.
 
-import { displayName, isSelf } from "../util/jid";
+import type { EndedReason } from "../types";
+import { displayName, isSelf, isStatusBroadcast } from "../util/jid";
 
 export const session = $state({
   loggedIn: false,
   connected: false,
+  /** Set once the connection has stopped for good; only a restart reconnects. */
+  ended: null as EndedReason | null,
   jid: null as string | null,
   /** Our own LID (the self chat may be keyed by it before LID→PN is learned). */
   lid: null as string | null,
@@ -48,6 +51,7 @@ export function isOwnChat(jid: string): boolean {
 
 /** Title for a chat row/header: "<Name> (You)" for the self chat. */
 export function chatTitle(jid: string, name?: string | null): string {
+  if (isStatusBroadcast(jid)) return "Status"; // everyone's updates share this feed
   if (isOwnChat(jid)) return `${session.pushName || name || displayName(session.jid ?? jid)} (You)`;
   return displayName(jid, name);
 }
