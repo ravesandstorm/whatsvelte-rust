@@ -1,14 +1,20 @@
-// Sends the read receipts we owe, each at most once.
+// Sends the read receipts we owe, each at most once, and tells our other
+// devices about chats read here while that couldn't be done.
 //
 // Owed receipts sit in the chat row (`receiptOutbox`), so they survive being
 // offline or a restart. A batch is taken out, and that removal saved, *before*
 // it is sent: quitting mid-send can lose a receipt but never repeat one. Only a
 // send the backend reports as failed goes back in the outbox.
+//
+// "Chat read" (`markReadOwed`) is owed the same way, but it covers the whole
+// chat: once there is something unread again it is dropped, not sent.
 
 import { api } from "./ipc";
 import { persistChatsNow, schedulePersistChats } from "./persist";
 import type { UnreadRef } from "./read-state";
+import type { ReadUpTo } from "./types";
 import { chats, currentChatKey } from "./stores/chats.svelte";
+import { isPending, messagesFor, protoParticipant } from "./stores/messages.svelte";
 import { session } from "./stores/session.svelte";
 import { settings, setSendReadReceipts } from "./stores/settings.svelte";
 
@@ -51,10 +57,58 @@ function takeAll(): { jid: string; refs: UnreadRef[] }[] {
   return out;
 }
 
+function setMarkOwed(jid: string, owed: boolean) {
+  const c = chats.get(jid);
+  if (!c || !!c.markReadOwed === owed) return;
+  chats.set(jid, { ...c, markReadOwed: owed });
+  schedulePersistChats();
+}
+
+/** The newest message at or before `time`, as the protocol names it. */
+function lastRead(jid: string, time: number): ReadUpTo {
+  const m = messagesFor(jid).findLast((x) => x.timestamp <= time && !isPending(x));
+  if (!m) return { time };
+  return { time, messageId: m.id, fromMe: m.fromMe, participant: protoParticipant(m) };
+}
+
+async function sendMarkRead(jid: string, late = false) {
+  const key = currentChatKey(jid);
+  const c = chats.get(key);
+  // Gone, or unread again: marking it now would cover messages nobody saw.
+  if (!c || c.unread > 0) return;
+  try {
+    // Sends nothing if receipts were switched off since (see ipc.ts).
+    // Sent late, it may beat messages still on their way to us, so it says how
+    // far we had read.
+    await api.markRead(key, late ? lastRead(key, c.readUpTo ?? c.timestamp) : null);
+  } catch (e) {
+    console.error("markRead failed", e);
+    if (!settings.sendReadReceipts) return;
+    setMarkOwed(currentChatKey(jid), true); // the next flush tries again
+  }
+}
+
+/** Every chat that owes a "chat read", no longer marked as owing it. */
+function takeMarks(): string[] {
+  const out = [...chats.values()].filter((c) => c.markReadOwed).map((c) => c.jid);
+  for (const jid of out) setMarkOwed(jid, false);
+  return out;
+}
+
+/** `jid` was just read here: tell our other devices, now or once we can. */
+export function queueMarkRead(jid: string) {
+  if (!settings.sendReadReceipts) return;
+  setMarkOwed(jid, !session.connected);
+  if (session.connected) void sendMarkRead(jid);
+}
+
 /** The "send read receipts" switch. Turning it off also drops what's queued. */
 export function setReceiptsEnabled(on: boolean) {
   setSendReadReceipts(on);
-  if (!on) takeAll();
+  if (!on) {
+    takeAll();
+    takeMarks();
+  }
 }
 
 /** Send everything owed. Called after a short debounce and on (re)connect. */
@@ -72,7 +126,9 @@ export function flushReceipts(): Promise<void> {
 async function send() {
   if (!session.connected) return; // the next connect flushes
   const taken = takeAll();
-  if (!taken.length) return;
+  // While the saved chats load, unread messages may not be counted yet.
+  const marks = session.hydrating ? [] : takeMarks();
+  if (!taken.length && !marks.length) return;
   await persistChatsNow();
 
   let failed = false;
@@ -104,4 +160,5 @@ async function send() {
     }
   }
   if (failed) schedule(RETRY_MS);
+  for (const jid of marks) await sendMarkRead(jid, true);
 }

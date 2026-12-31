@@ -3,8 +3,8 @@
 // UI isn't empty on a plain restart (when no HistorySync event fires).
 
 import { api, on } from "../ipc";
-import { isDirect, isGroup, normalizeJid } from "../util/jid";
-import { session } from "./session.svelte";
+import { formatPhone, isDirect, isGroup, normalizeJid } from "../util/jid";
+import { isOwnChat, session } from "./session.svelte";
 import {
   addHistoryMessages,
   addMessage,
@@ -34,10 +34,12 @@ import {
   noteHistory,
   noteReadElsewhere,
   noteReadReceipt,
+  noteReadable,
   readStateReady,
   upgradeReadState,
 } from "./read.svelte";
 import { flushReceipts } from "../receipt-outbox";
+import { showToast } from "./toast.svelte";
 import { canonicalJid, clearLidMap, learnLidMapping, loadLidMap, unifyLid } from "./lid";
 import { clearNameCache, contactFor, learnName, loadNameCache, setName } from "./contacts.svelte";
 import {
@@ -51,6 +53,7 @@ import {
   setAccount,
 } from "../persist";
 import type {
+  CallDto,
   ChatFlagsDto,
   ChatReadDto,
   EndedReason,
@@ -158,6 +161,34 @@ const nextFrame = (): Promise<void> =>
 
 let rewrites: Promise<void> = Promise.resolve();
 
+/** A sender's address as our keys have it: bare (the LID map has no device
+ * suffixes), and in phone-number form when known. */
+function senderKey(jid: string): string {
+  return canonicalJid(normalizeJid(jid));
+}
+
+/** The key `u`'s reaction is stored under. */
+function reactorOf(u: MessageUpdateDto): string {
+  if (u.fromMe && session.jid) return normalizeJid(session.jid);
+  const key = senderKey(u.senderJid ?? "");
+  const alt = normalizeJid(u.senderAltJid ?? "");
+  return key.endsWith("@lid") && alt.endsWith("@s.whatsapp.net") ? alt : key;
+}
+
+/** Calls already announced (an offer can be delivered more than once). */
+const announcedCalls = new Set<string>();
+
+/** Calls can't be answered here, so say who is ringing. */
+async function announceCall(c: CallDto) {
+  if (announcedCalls.has(c.callId)) return;
+  announcedCalls.add(c.callId);
+  await unifyLid(normalizeJid(c.from)); // a LID alone names nobody
+  const from = senderKey(c.from);
+  const name = contactFor(from)?.name ?? c.fromName ?? formatPhone(from);
+  const kind = c.group ? "group" : c.video ? "video" : "voice";
+  showToast(`Incoming ${kind} call from ${name}. Answer it on your phone.`);
+}
+
 /** Every address the sender of `u` is known by. */
 async function senderAddresses(u: MessageUpdateDto): Promise<string[]> {
   const known = [u.senderJid, u.senderAltJid];
@@ -169,7 +200,7 @@ async function senderAddresses(u: MessageUpdateDto): Promise<string[]> {
       console.error("resolve editor failed", e);
     }
   }
-  return known.flatMap((j) => (j ? [normalizeJid(j), normalizeJid(canonicalJid(j))] : []));
+  return known.flatMap((j) => (j ? [normalizeJid(j), senderKey(j)] : []));
 }
 
 /** Apply an edit or a delete-for-everyone. The library only checks who the
@@ -184,7 +215,7 @@ async function applyRewrite(u: MessageUpdateDto) {
   };
   const jid = canonicalJid(u.chatJid);
   if (u.kind === "revoke") {
-    const senderJid = canonicalJid(u.senderJid ?? "");
+    const senderJid = senderKey(u.senderJid ?? "");
     applyRevoke(jid, u.targetId, { senderJid, fromMe: u.fromMe, timestamp: u.timestamp }, allow);
   } else if (u.kind === "edit") {
     applyEdit(jid, u.targetId, u.text, u.timestamp, allow);
@@ -214,9 +245,15 @@ export async function startEventBridge() {
   await on("wa://auth/paired", async () => {
     session.qrCode = null;
     session.pairCode = null;
+    session.pairError = false;
     await refreshStatus();
     if (session.jid) await setAccount(session.jid);
   });
+  await on<{ error: string }>("wa://auth/pair-error", (p) => {
+    session.pairError = true;
+    console.error("pairing failed", p.error);
+  });
+  await on<CallDto>("wa://call", (c) => void announceCall(c));
   await on("wa://auth/logged-out", async () => {
     // Manual or server-initiated logout — do a full reset so no stale state
     // (cache or device key) can survive into a re-pair.
@@ -249,6 +286,7 @@ export async function startEventBridge() {
     if (isBlankMessage(cm)) return; // protocol traffic: nothing to show
     const jid = cm.chatJid;
     const isNew = addMessage(cm);
+    noteReadable(cm);
     touchChat(jid, cm.text, cm.timestamp);
     if (isNew) {
       if (!cm.fromMe) noteArrival(cm);
@@ -265,7 +303,7 @@ export async function startEventBridge() {
     // Learn the mapping (and merge any pre-existing split) for next time — for
     // both the chat JID and the participant sender JID.
     void unifyLid(m.chatJid);
-    if (m.senderJid && m.senderJid !== m.chatJid) void unifyLid(m.senderJid);
+    if (m.senderJid && m.senderJid !== m.chatJid) void unifyLid(normalizeJid(m.senderJid));
   });
 
   await on<HistoryDto>("wa://history", (h) => {
@@ -279,10 +317,11 @@ export async function startEventBridge() {
     const messages = h.messages.map((m) => {
       const cm = canonicalMessage(m);
       if (m.pushName && !m.fromMe) learnSenderName(cm);
-      if (m.senderJid && m.senderJid !== m.chatJid) void unifyLid(m.senderJid);
+      if (m.senderJid && m.senderJid !== m.chatJid) void unifyLid(normalizeJid(m.senderJid));
       return cm;
     });
     addHistoryMessages(messages);
+    messages.forEach(noteReadable);
     const byChat = new Map<string, UiMessage[]>();
     for (const m of messages) {
       if (isBlankMessage(m)) continue;
@@ -328,8 +367,11 @@ export async function startEventBridge() {
 
   await on<MessageUpdateDto>("wa://message/update", (u) => {
     if (u.kind === "reaction") {
-      const reactor = normalizeJid(canonicalJid(u.senderJid ?? ""));
-      applyReaction(canonicalJid(u.chatJid), u.targetId, reactor, u.text ?? "");
+      const reactor = reactorOf(u);
+      const sender = normalizeJid(u.senderJid ?? "");
+      const same = (key: string) =>
+        key === sender || senderKey(key) === reactor || (u.fromMe && isOwnChat(key));
+      applyReaction(canonicalJid(u.chatJid), u.targetId, reactor, u.text ?? "", same);
     } else {
       // One at a time, so a slow address lookup can't reorder them.
       rewrites = rewrites
@@ -337,7 +379,7 @@ export async function startEventBridge() {
         .catch((e) => console.error("message update failed", e));
     }
     void unifyLid(u.chatJid);
-    if (u.senderJid && u.senderJid !== u.chatJid) void unifyLid(u.senderJid);
+    if (u.senderJid && u.senderJid !== u.chatJid) void unifyLid(normalizeJid(u.senderJid));
   });
 
   // A "delete for me" synced from another linked device (or our own re-sync) —
@@ -462,7 +504,9 @@ function learnSenderName(m: UiMessage) {
  * original addressing for protocol actions on it. */
 function canonicalMessage(m: MessageDto): UiMessage {
   const jid = canonicalJid(m.chatJid);
-  const senderJid = canonicalJid(m.senderJid);
+  // Left as sent unless the sender has a phone-number form.
+  const bare = normalizeJid(m.senderJid);
+  const senderJid = canonicalJid(bare) === bare ? m.senderJid : canonicalJid(bare);
   if (jid === m.chatJid && senderJid === m.senderJid) return m;
   const out: UiMessage = { ...m, chatJid: jid, senderJid };
   if (jid !== m.chatJid) out.wireChatJid = m.chatJid;
@@ -498,6 +542,7 @@ export async function resetAll() {
   session.jid = null;
   session.lid = null;
   session.pushName = null;
+  session.pairError = false;
   session.hydrating = false;
   session.hydrateTotal = 0;
   session.hydrateDone = 0;
@@ -510,6 +555,7 @@ export async function resetAll() {
   groupNames = null;
   groupFetch++;
   lookedUp.clear();
+  announcedCalls.clear();
   chats.clear();
   clearMessages();
   discardPending();
