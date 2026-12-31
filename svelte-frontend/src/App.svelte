@@ -21,9 +21,11 @@
 
 <!-- Source of truth is the handshake type: registered (IK) = logged in,
      unregistered (XX) = logged out. While we rehydrate the cached chats from
-     IndexedDB show the loading screen (with a progress bar); then show the chats
+     IndexedDB, or the backend hasn't said yet which it is, show the loading screen (with a progress bar); then show the chats
      (offline-ok), or a connecting screen for a fresh cache-less session. -->
-{#if !session.registered}
+{#if !session.statusKnown}
+  <LoadingScreen />
+{:else if !session.registered}
   <PairingScreen />
 {:else if session.hydrating}
   <LoadingScreen />

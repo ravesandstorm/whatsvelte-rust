@@ -11,6 +11,9 @@ export const session = $state({
   jid: null as string | null,
   /** Our own LID (the self chat may be keyed by it before LID→PN is learned). */
   lid: null as string | null,
+  /** The backend has said whether we are paired. Until then `registered` means
+   * nothing: don't ask for a QR scan, and don't take saved chats for stale. */
+  statusKnown: false,
   /** Persistent "already paired" flag — show a loading screen (not the QR) on
    * relaunch while the connection comes up. */
   registered: false,

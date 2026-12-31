@@ -65,6 +65,8 @@ import type {
 } from "../types";
 
 let started = false;
+/** Pause before asking again when the backend didn't say whether we're paired. */
+const STATUS_RETRY_MS = 1000;
 /** Channels are fetched once per connected session (not in history sync). */
 let newslettersLoaded = false;
 
@@ -393,7 +395,13 @@ export async function startEventBridge() {
   //    (reported as `registered`): IK ⇒ logged in, XX ⇒ logged out. It's a local
   //    DB read, so it's known even offline — we never log out a registered user
   //    just because the connection hasn't come up yet.
+  //    No answer (the backend may still be busy) says neither: ask again, and
+  //    wipe nothing meanwhile.
   await refreshStatus();
+  while (!session.statusKnown) {
+    await new Promise((r) => setTimeout(r, STATUS_RETRY_MS));
+    await refreshStatus();
+  }
 
   // 3. Reconcile IndexedDB against the handshake truth.
   try {
@@ -523,6 +531,7 @@ export async function refreshStatus() {
     session.lid = s.lid;
     if (s.lid && s.jid) learnLidMapping(s.lid, s.jid);
     session.registered = s.registered;
+    session.statusKnown = true;
     session.pushName = s.pushName;
     session.ended = s.ended ?? null;
   } catch (e) {
@@ -538,6 +547,7 @@ export async function resetAll() {
   session.connected = false;
   session.ended = null;
   session.registered = false;
+  session.statusKnown = true;
   session.clientDead = false;
   session.jid = null;
   session.lid = null;
