@@ -5,6 +5,7 @@
 mod auth;
 mod chat_settings;
 mod contacts;
+mod groups;
 mod media;
 mod messaging;
 mod newsletters;
@@ -12,6 +13,7 @@ mod newsletters;
 pub use auth::*;
 pub use chat_settings::*;
 pub use contacts::*;
+pub use groups::*;
 pub use media::*;
 pub use messaging::*;
 pub use newsletters::*;

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { chatUi } from "../../lib/stores/chats.svelte";
   import { ui } from "../../lib/stores/ui.svelte";
+  import ConnectionBanner from "./ConnectionBanner.svelte";
   import ChatList from "./ChatList.svelte";
   import Conversation from "./Conversation.svelte";
   import MediaLightbox from "./MediaLightbox.svelte";
@@ -20,6 +21,8 @@
   <MediaLightbox />
 {/if}
 
+<div class="shell">
+<ConnectionBanner />
 <div class="layout">
   <aside class="pane"><ChatList /></aside>
   <section class="pane">
@@ -35,10 +38,17 @@
     {/if}
   </section>
 </div>
+</div>
 
 <style>
-  .layout {
+  .shell {
     height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+  .layout {
+    flex: 1;
+    min-height: 0;
     display: grid;
     grid-template-columns: 360px 1fr;
     /* Pin the single row to the viewport so panes get a definite height to

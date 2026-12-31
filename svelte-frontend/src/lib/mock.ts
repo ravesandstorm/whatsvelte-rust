@@ -11,7 +11,7 @@
 
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
-import type { ChatDto, MessageDto } from "./types";
+import type { ChatDto, MediaDto, MediaSendOptions, MessageDto } from "./types";
 
 export function mockEnabled(): boolean {
   if (import.meta.env.VITE_MOCK === "1") return true;
@@ -67,6 +67,25 @@ function makeMessage(jid: string, ts: number, fromMe: boolean, text?: string): M
     thumbnail: null,
     media: null,
     quoted: null,
+    serverId: null,
+  };
+}
+
+/** What a media send reports as uploaded (nothing can be downloaded here). */
+function mockMedia(kind: string, o: MediaSendOptions): MediaDto {
+  const hash = `mock${idCounter++}`;
+  return {
+    kind,
+    mimetype: o.mimetype ?? null,
+    fileName: o.fileName ?? null,
+    width: null,
+    height: null,
+    durationSecs: o.durationSecs ?? null,
+    isAnimated: null,
+    descriptor: {
+      directPath: "/mock", mediaKey: hash, fileSha256: hash, fileEncSha256: hash,
+      fileLength: 0, mediaType: kind,
+    },
   };
 }
 
@@ -111,6 +130,7 @@ export async function installMock(): Promise<void> {
   }
   await wipeIndexedDb();
 
+  let actions = 0;
   mockIPC(
     (cmd, args) => {
       const a = (args ?? {}) as Record<string, any>;
@@ -118,13 +138,23 @@ export async function installMock(): Promise<void> {
         case "auth_status":
           return {
             sessionId: "default", loggedIn: true, connected: true,
-            jid: ME, lid: null, registered: true, pushName: "Me (mock)",
+            jid: ME, lid: null, registered: true, pushName: "Me (mock)", ended: null,
           };
         case "list_newsletters":
+        case "list_groups":
           return [];
         case "send_text":
         case "send_reply":
-          return { sessionId: "default", messageId: `MOCKSENT${Date.now().toString(36)}`, to: a.jid };
+          return { sessionId: "default", messageId: `MOCKSENT${Date.now().toString(36)}`, to: a.jid, media: null };
+        case "send_media":
+          return {
+            sessionId: "default", messageId: `MOCKSENT${Date.now().toString(36)}`, to: a.jid,
+            media: mockMedia(a.mediaType, a.options),
+          };
+        case "edit_message":
+        case "revoke_message":
+        case "send_reaction":
+          return { sessionId: "default", messageId: `MOCKACT${++actions}`, to: a.jid, media: null };
         case "get_contact":
           return { jid: a.jid, name: null, verifiedName: null, lid: null, pictureUrl: null };
         case "resolve_jid":
@@ -132,7 +162,7 @@ export async function installMock(): Promise<void> {
         case "get_profile_picture_url":
           return null;
         default:
-          return null; // mark_read, mute/pin/archive, reactions, etc.: no-ops
+          return null; // mark_read, mute/pin/archive, etc.: no-ops
       }
     },
     { shouldMockEvents: true },

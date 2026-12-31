@@ -17,8 +17,12 @@ type Receipt = { jid: string; sender: string | null; ids: string[] };
 /** Everything the "server" was told, across restarts. */
 let receipts: Receipt[];
 let chatReads: string[];
+/** How far each of those said we had read; null for all of the chat. */
+let readLimits: unknown[];
 /** Makes mark_read_messages misbehave. */
 let sendHook: (() => Promise<void>) | null;
+/** Makes mark_read misbehave. */
+let markHook: (() => Promise<void>) | null;
 let online: boolean;
 let focused: boolean;
 let lidMap: Record<string, string>;
@@ -45,11 +49,15 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "auth_status":
         return { loggedIn: true, connected: online, jid: ME, lid: null, registered: true, pushName: "Me" };
       case "list_newsletters":
+      case "list_groups":
         return [];
       case "resolve_jid":
         return { pn: lidMap[a.jid] ?? null, lid: null };
       case "mark_read":
+        if (!online) throw new Error("not connected");
+        if (markHook) await markHook();
         chatReads.push(a.jid);
+        readLimits.push(a.upTo);
         return;
       case "mark_read_messages":
         if (!online) throw new Error("not connected");
@@ -140,7 +148,9 @@ beforeEach(async () => {
   vi.stubGlobal("document", { hasFocus: () => focused });
   receipts = [];
   chatReads = [];
+  readLimits = [];
   sendHook = null;
+  markHook = null;
   online = true;
   focused = true;
   lidMap = {};
@@ -361,7 +371,141 @@ describe("offline", () => {
   });
 });
 
+describe("chats read while offline", () => {
+  async function connection(up: boolean) {
+    online = up;
+    emit("wa://conn/state", {});
+    await settle();
+  }
+  async function readOffline(jid = A) {
+    receive("a", 100);
+    await connection(false);
+    readChat(jid);
+  }
+  const owed = (jid = A) => !!app.chats.chats.get(jid)?.markReadOwed;
+
+  it("obeys the read-receipts switch, and drops what's owed when turned off", async () => {
+    await readOffline();
+    expect(owed()).toBe(true);
+    app.outbox.setReceiptsEnabled(false);
+    expect(owed()).toBe(false);
+    receive("b", 101);
+    readChat();
+    expect(owed()).toBe(false); // nothing is owed while off
+    app.outbox.setReceiptsEnabled(true);
+    await connection(true);
+    await sync();
+    expect(chatReads).toEqual([]);
+  });
+
+  it("drops it, unsent, when the chat has unread messages again", async () => {
+    await readOffline();
+    leaveChat();
+    receive("b", 101);
+    await connection(true);
+    await sync();
+    expect(chatReads).toEqual([]);
+    expect(owed()).toBe(false);
+    readChat();
+    await sync();
+    expect(chatReads).toEqual([A]);
+  });
+
+  it("sends it once, after a restart", async () => {
+    await readOffline();
+    await restart();
+    expect(chatReads).toEqual([]);
+    await connection(true);
+    await sync();
+    await restart();
+    expect(chatReads).toEqual([A]);
+  });
+
+  it("keeps it owed when the call fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    markHook = async () => {
+      throw new Error("socket closed");
+    };
+    receive("a", 100);
+    readChat();
+    await settle();
+    expect(owed()).toBe(true);
+    await sync(); // fails again
+    expect(owed()).toBe(true);
+    markHook = null;
+    await sync();
+    await sync();
+    expect(chatReads).toEqual([A]);
+  });
+
+  it("uses the chat's current key after a LID chat is merged", async () => {
+    receive("l", 100, { chatJid: A_LID, senderJid: A_LID });
+    await connection(false);
+    readChat(A_LID);
+    app.chats.mergeChats(A_LID, A);
+    await connection(true);
+    await sync();
+    expect(chatReads).toEqual([A]);
+  });
+
+  it("says how far we had read only when it is sent late", async () => {
+    await readOffline();
+    await connection(true);
+    await sync();
+    receive("b", 101);
+    readChat();
+    await sync();
+    expect(readLimits).toEqual([
+      { time: 100, messageId: "a", fromMe: false, participant: null },
+      null,
+    ]);
+  });
+
+  it("ignores a chat that was deleted meanwhile", async () => {
+    await readOffline();
+    app.chats.chats.delete(A);
+    await connection(true);
+    await sync();
+    expect(chatReads).toEqual([]);
+    expect(app.chats.chats.has(A)).toBe(false);
+  });
+
+  it("leaves receipts as they were", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    markHook = async () => {
+      throw new Error("socket closed");
+    };
+    receive("a", 100);
+    readChat();
+    await sync();
+    receive("b", 101); // read on arrival
+    await vi.waitFor(() => expect(sentIds()).toEqual(["a", "b"]), 2000); // not held back
+    markHook = null;
+  });
+});
+
 describe("who gets a receipt", () => {
+  it("leaves out messages this device couldn't show, even once out of memory", async () => {
+    receive("u", 100, { kind: "undecryptable", text: null });
+    for (let i = 0; i < 40; i++) receive("m" + i, 101 + i);
+    app.read.markSeen(A, ["u"]);
+    readChat();
+    await sync();
+    expect(unread()).toBe(0);
+    expect(sentIds()).toHaveLength(40);
+    expect(sentIds()).not.toContain("u");
+  });
+
+  it("covers such a message once it can be read", async () => {
+    receive("u", 100, { kind: "undecryptable", text: null });
+    app.read.markSeen(A, ["u"]);
+    receive("u", 100);
+    expect(unread()).toBe(1);
+    readChat();
+    await sync();
+    expect(sentIds()).toEqual(["u"]);
+  });
+
   it("covers messages that were jumped past", async () => {
     for (let i = 0; i < 60; i++) receive("m" + i, 100 + i);
     app.read.markSeen(A, ["m58", "m59"]);

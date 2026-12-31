@@ -1,13 +1,19 @@
 // Connection / auth state. A single reactive object mutated from events.ts.
 
-import { displayName, isSelf } from "../util/jid";
+import type { EndedReason } from "../types";
+import { displayName, isSelf, isStatusBroadcast } from "../util/jid";
 
 export const session = $state({
   loggedIn: false,
   connected: false,
+  /** Set once the connection has stopped for good; only a restart reconnects. */
+  ended: null as EndedReason | null,
   jid: null as string | null,
   /** Our own LID (the self chat may be keyed by it before LID→PN is learned). */
   lid: null as string | null,
+  /** The backend has said whether we are paired. Until then `registered` means
+   * nothing: don't ask for a QR scan, and don't take saved chats for stale. */
+  statusKnown: false,
   /** Persistent "already paired" flag — show a loading screen (not the QR) on
    * relaunch while the connection comes up. */
   registered: false,
@@ -20,6 +26,8 @@ export const session = $state({
   /** True once the backend run loop has shut down (all QR codes expired) while
    * still unpaired. The on-screen QR is stale and the app must be relaunched. */
   clientDead: false,
+  /** The last attempt to link this device failed; cleared on success or reset. */
+  pairError: false,
 
   // --- Frontend hydration progress (loading cached chats from IndexedDB) ----
   // The backend has no chat/message query API; on restart the UI is rebuilt
@@ -48,6 +56,7 @@ export function isOwnChat(jid: string): boolean {
 
 /** Title for a chat row/header: "<Name> (You)" for the self chat. */
 export function chatTitle(jid: string, name?: string | null): string {
+  if (isStatusBroadcast(jid)) return "Status"; // everyone's updates share this feed
   if (isOwnChat(jid)) return `${session.pushName || name || displayName(session.jid ?? jid)} (You)`;
   return displayName(jid, name);
 }

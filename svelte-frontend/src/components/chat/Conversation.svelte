@@ -4,7 +4,7 @@
   import { contactFor } from "../../lib/stores/contacts.svelte";
   import { chatTitle } from "../../lib/stores/session.svelte";
   import { wallpaperCss, wallpaperFor } from "../../lib/stores/settings.svelte";
-  import { isGroup } from "../../lib/util/jid";
+  import { isGroup, isStatus } from "../../lib/util/jid";
   import Avatar from "../common/Avatar.svelte";
   import MessageList from "./MessageList.svelte";
   import MessageComposer from "./MessageComposer.svelte";
@@ -22,7 +22,10 @@
     <div class="title">{name}</div>
   </header>
   <MessageList messages={msgs} chatJid={jid} />
-  <MessageComposer {jid} />
+  <!-- Nothing can be posted or replied to in the status feed from here. -->
+  {#if !isStatus(jid)}
+    <MessageComposer {jid} />
+  {/if}
 </div>
 
 <style>

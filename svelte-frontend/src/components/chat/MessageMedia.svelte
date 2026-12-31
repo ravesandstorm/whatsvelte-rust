@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { openPath } from "@tauri-apps/plugin-opener";
   import type { MediaDto } from "../../lib/types";
   import { api } from "../../lib/ipc";
   import { formatDuration, mediaSrc } from "../../lib/media";
+  import { session } from "../../lib/stores/session.svelte";
   import { openLightbox as openViewer } from "../../lib/stores/ui.svelte";
 
   let { media, thumbnail }: { media: MediaDto; thumbnail: string | null } = $props();
@@ -30,8 +32,13 @@
     }
   }
 
+  // One try when shown, and one more on reconnect if that failed. `load` reads
+  // and writes its own state, so it must stay untracked or a failure would
+  // re-run this at once, forever. The first try doesn't wait for a connection:
+  // cached files load offline.
   $effect(() => {
-    if (auto) void load();
+    const online = session.connected;
+    if (auto) untrack(() => void ((online || !error) && load()));
   });
 
   // Documents open in the OS default app (no in-app renderer): download to the
@@ -108,7 +115,7 @@
       <img src={src} alt="sticker" />
     {:else}
       <div class="sticker-loading">
-        <div class="media-spinner"></div>
+        {#if loading}<div class="media-spinner"></div>{/if}
       </div>
     {/if}
   </div>
@@ -156,7 +163,14 @@
   </div>
 {/if}
 
-{#if error}<div class="err">Couldn't load media</div>{/if}
+{#if error}
+  <div class="err">
+    Couldn't load media
+    {#if auto || media.kind === "audio"}
+      <button class="retry" onclick={() => void load()}>Retry</button>
+    {/if}
+  </div>
+{/if}
 
 <style>
   .image {
@@ -317,5 +331,14 @@
     color: #e06457;
     font-size: 12px;
     margin-top: 2px;
+  }
+  .retry {
+    border: none;
+    padding: 0 2px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
   }
 </style>

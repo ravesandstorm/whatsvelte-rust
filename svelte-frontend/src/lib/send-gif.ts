@@ -67,7 +67,7 @@ export async function sendGif(jid: string, gif: Gif): Promise<void> {
           mimetype: "image/gif",
           jpegThumbnail: thumb,
         });
-    confirmOptimistic(jid, tempId, r.messageId);
+    confirmOptimistic(jid, tempId, r.messageId, r.media);
   } catch (e) {
     console.error("send gif failed", e);
     failOptimistic(jid, tempId);

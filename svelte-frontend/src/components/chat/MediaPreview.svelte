@@ -108,7 +108,9 @@
 
       try {
         const r = await api.sendMedia(jid, path, attachment.kind, opts);
-        confirmOptimistic(jid, tempId, r.messageId);
+        // Audio has no caption on the wire.
+        const sent = attachment.kind === "audio" ? null : (opts.caption ?? null);
+        confirmOptimistic(jid, tempId, r.messageId, r.media, sent);
       } catch (e) {
         console.error("send media failed", e);
         failOptimistic(jid, tempId);

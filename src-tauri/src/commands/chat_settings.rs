@@ -1,6 +1,7 @@
 //! Server-synced chat settings (mute / pin / archive). Thin wrappers over
 //! `client.chat_actions()`; the resulting app-state change is echoed back as a
 //! `MuteUpdate`/`PinUpdate`/`ArchiveUpdate` event (see bridge `wa://chat/flags`).
+//! Archiving also unpins and pinning also unarchives; each sends both events.
 
 use std::sync::Arc;
 

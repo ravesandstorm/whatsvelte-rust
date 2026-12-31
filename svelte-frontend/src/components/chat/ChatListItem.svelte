@@ -1,6 +1,13 @@
 <script lang="ts">
   import type { Chat } from "../../lib/stores/chats.svelte";
-  import { chatUi, selectChat, setChatFlag } from "../../lib/stores/chats.svelte";
+  import {
+    chats,
+    chatUi,
+    currentChatKey,
+    selectChat,
+    setChatFlag,
+  } from "../../lib/stores/chats.svelte";
+  import { showToast } from "../../lib/stores/toast.svelte";
   import { contactFor } from "../../lib/stores/contacts.svelte";
   import { messagesFor, type MessageStatus } from "../../lib/stores/messages.svelte";
   import { api } from "../../lib/ipc";
@@ -58,18 +65,29 @@
     menu = { x: e.clientX, y: e.clientY };
   }
 
+  const VERBS = {
+    muted: ["mute", "unmute"],
+    pinned: ["pin", "unpin"],
+    archived: ["archive", "unarchive"],
+  };
+
   async function toggle(
     flag: "muted" | "pinned" | "archived",
     call: (jid: string, v: boolean) => Promise<void>,
   ) {
+    const jid = chat.jid;
     const next = !chat[flag];
     menu = null;
-    setChatFlag(chat.jid, flag, next); // optimistic; server echo confirms
+    setChatFlag(jid, flag, next); // optimistic; server echo confirms
     try {
-      await call(chat.jid, next);
+      await call(jid, next);
     } catch (err) {
       console.error(`set ${flag} failed`, err);
-      setChatFlag(chat.jid, flag, !next); // revert on failure
+      // Revert only our own value: the chat may have been changed (or re-keyed)
+      // while the call was out.
+      const key = currentChatKey(jid);
+      if (!!chats.get(key)?.[flag] === next) setChatFlag(key, flag, !next);
+      showToast(`Couldn't ${VERBS[flag][next ? 0 : 1]} the chat`);
     }
   }
 </script>
@@ -77,6 +95,8 @@
 {#snippet tickIcon()}
   {#if preview.status === "sending"}
     <span class="tick">🕓</span>
+  {:else if preview.status === "failed"}
+    <span class="tick failed" title="Not sent">!</span>
   {:else if tickDouble}
     <svg class="tick-svg" class:read={tickRead} viewBox="0 0 100 100" aria-hidden="true"
       ><path
@@ -188,11 +208,11 @@
   .menu-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 40;
+    z-index: 2100; /* above toasts */
   }
   .menu {
     position: fixed;
-    z-index: 41;
+    z-index: 2101;
     background: var(--wa-panel-2);
     border: 1px solid var(--wa-border);
     border-radius: 8px;
@@ -246,5 +266,9 @@
     place-items: center;
     padding: 0 6px;
     flex-shrink: 0;
+  }
+  .tick.failed {
+    color: #e06457;
+    font-weight: 700;
   }
 </style>

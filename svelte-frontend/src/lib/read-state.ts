@@ -25,6 +25,9 @@ export interface UnreadRef {
   sender?: string;
   /** Already seen on screen: no further receipt is owed for it. */
   acked?: boolean;
+  /** Only a placeholder for it arrived: its sender must not be told it was
+   * read. Cleared when the real message comes. */
+  unreadable?: boolean;
 }
 
 export interface ReadState {

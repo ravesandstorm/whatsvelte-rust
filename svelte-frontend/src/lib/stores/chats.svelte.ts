@@ -14,6 +14,8 @@ export interface Chat extends ReadState {
   timestamp: number;
   /** Read receipts owed but not sent yet (lib/receipt-outbox.ts). */
   receiptOutbox?: UnreadRef[];
+  /** "Chat read" still to be told to our other devices (lib/receipt-outbox.ts). */
+  markReadOwed?: boolean;
   muted?: boolean;
   pinned?: boolean;
   archived?: boolean;
@@ -107,16 +109,21 @@ function readdress(c: Chat, fromJid: string, toJid: string) {
     unreadRefs: fix(c.unreadRefs),
     readUpTo: c.readUpTo,
     receiptOutbox: fix(c.receiptOutbox),
+    markReadOwed: c.markReadOwed,
   };
 }
 
-type ReadFields = ReadState & Pick<Chat, "receiptOutbox">;
+type ReadFields = ReadState & Pick<Chat, "receiptOutbox" | "markReadOwed">;
 
 function combineRead(a: ReadFields | undefined, b: ReadFields): ReadFields {
   if (!a) return b;
   const outbox = new Map<string, UnreadRef>();
   for (const r of [...(a.receiptOutbox ?? []), ...(b.receiptOutbox ?? [])]) outbox.set(r.id, r);
-  return { ...mergeRead(a, b), receiptOutbox: [...outbox.values()] };
+  return {
+    ...mergeRead(a, b),
+    receiptOutbox: [...outbox.values()],
+    markReadOwed: a.markReadOwed || b.markReadOwed,
+  };
 }
 
 /**
@@ -225,6 +232,15 @@ export function getDraft(jid: string): string {
 export function setChatName(jid: string, name: string) {
   const c = chats.get(jid);
   if (c && !c.name) {
+    chats.set(jid, { ...c, name });
+    schedulePersistChats();
+  }
+}
+
+/** Replace a chat's name (unlike `setChatName`, which only fills in a blank). */
+export function renameChat(jid: string, name: string) {
+  const c = chats.get(jid);
+  if (c && c.name !== name) {
     chats.set(jid, { ...c, name });
     schedulePersistChats();
   }

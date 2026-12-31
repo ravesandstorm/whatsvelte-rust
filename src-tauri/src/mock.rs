@@ -28,8 +28,8 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::dto::{
-    ChatDto, ContactDto, HistoryDto, MessageDto, PairCodeDto, QuotedDto, ReceiptDto, ResolveJidDto,
-    SendResultDto, StatusDto,
+    ChatDto, ContactDto, GroupNameDto, HistoryDto, MessageDto, PairCodeDto, QuotedDto, ReceiptDto,
+    ResolveJidDto, SendResultDto, StatusDto,
 };
 use crate::error::{ApiError, ApiResult};
 
@@ -122,6 +122,7 @@ fn make_message(rng: &mut Rng, jid: &str, timestamp: i64, from_me: bool, text: O
         media: None,
         quoted: None,
         album_parent_id: None,
+        server_id: None,
     }
 }
 
@@ -277,6 +278,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         set_chat_pinned,
         set_chat_archived,
         list_newsletters,
+        list_groups,
         mock_eval_result,
         mock_incoming,
         mock_history,
@@ -479,13 +481,24 @@ fn auth_status(app: AppHandle) -> ApiResult<StatusDto> {
         lid: None,
         registered: true,
         push_name: Some("Me (mock)".into()),
+        ended: None,
     })
+}
+
+/// A send under a fresh id.
+fn sent(jid: String) -> SendResultDto {
+    SendResultDto {
+        session_id: SESSION.into(),
+        message_id: next_id("MOCKSENT"),
+        to: jid,
+        media: None,
+    }
 }
 
 /// Sends succeed, then the receipts arrive as they would from the server.
 fn accept_send(jid: String, app: AppHandle) -> ApiResult<SendResultDto> {
-    let message_id = next_id("MOCKSENT");
-    let (chat, id) = (jid.clone(), message_id.clone());
+    let result = sent(jid);
+    let (chat, id) = (result.to.clone(), result.message_id.clone());
     tauri::async_runtime::spawn(async move {
         for (delay_ms, status) in [(300, "delivered"), (1200, "read")] {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -499,7 +512,7 @@ fn accept_send(jid: String, app: AppHandle) -> ApiResult<SendResultDto> {
             emit(&app, "wa://receipt", "Receipt", receipt);
         }
     });
-    Ok(SendResultDto { session_id: SESSION.into(), message_id, to: jid })
+    Ok(result)
 }
 
 #[tauri::command]
@@ -513,8 +526,18 @@ fn send_reply(jid: String, app: AppHandle) -> ApiResult<SendResultDto> {
 }
 
 #[tauri::command]
-fn edit_message(jid: String, app: AppHandle) -> ApiResult<SendResultDto> {
-    accept_send(jid, app)
+fn edit_message(jid: String) -> ApiResult<SendResultDto> {
+    Ok(sent(jid))
+}
+
+#[tauri::command]
+fn send_reaction(jid: String) -> ApiResult<SendResultDto> {
+    Ok(sent(jid))
+}
+
+#[tauri::command]
+fn revoke_message(jid: String) -> ApiResult<SendResultDto> {
+    Ok(sent(jid))
 }
 
 #[tauri::command]
@@ -539,6 +562,11 @@ fn get_profile_picture_url() -> ApiResult<Option<String>> {
 
 #[tauri::command]
 fn list_newsletters() -> ApiResult<Vec<ChatDto>> {
+    Ok(vec![])
+}
+
+#[tauri::command]
+fn list_groups() -> ApiResult<Vec<GroupNameDto>> {
     Ok(vec![])
 }
 
@@ -569,9 +597,7 @@ no_ops!(
     disconnect,
     auth_logout,
     reset_session,
-    revoke_message,
     delete_for_me,
-    send_reaction,
     mark_read,
     mark_read_messages,
     set_chat_muted,

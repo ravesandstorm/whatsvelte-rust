@@ -1,18 +1,18 @@
 <script lang="ts">
   import {
-    isPending,
+    canEdit,
+    canReact,
+    canReply,
     messagesFor,
     protoChatJid,
-    protoSenderJid,
-    restoreMessage,
+    protoParticipant,
     type UiMessage,
   } from "../../lib/stores/messages.svelte";
-  import { showToast } from "../../lib/stores/toast.svelte";
+  import { sendAction } from "../../lib/stores/refusals";
   import { formatTime } from "../../lib/util/time";
-  import { formatPhone, isGroup, normalizeJid } from "../../lib/util/jid";
+  import { formatPhone, isStatus, normalizeJid } from "../../lib/util/jid";
   import { contactFor, ensureContact } from "../../lib/stores/contacts.svelte";
   import { canonicalJid } from "../../lib/stores/lid";
-  import { applyReaction } from "../../lib/stores/messages.svelte";
   import { startEdit, startReply } from "../../lib/stores/compose.svelte";
   import { scrollToMessage } from "../../lib/stores/scroll.svelte";
   import { session } from "../../lib/stores/session.svelte";
@@ -75,31 +75,34 @@
     const current = me ? message.reactions?.[me] : undefined;
     const next = current === emoji ? "" : emoji;
     const before = message;
-    applyReaction(message.chatJid, message.id, me, next); // optimistic
-    try {
-      await api.sendReaction(
-        protoChatJid(before),
-        before.id,
-        before.fromMe,
-        next,
-        isGroup(before.chatJid) && !before.fromMe ? protoSenderJid(before) : null,
-      );
-    } catch (e) {
-      console.error("react failed", e);
-      restoreMessage(before);
-      showToast("Couldn't send reaction");
-    }
+    await sendAction(
+      before,
+      { kind: "reaction", reactor: me, emoji: next },
+      () =>
+        api.sendReaction(
+          protoChatJid(before),
+          before.id,
+          before.fromMe,
+          next,
+          protoParticipant(before),
+          before.serverId ?? null,
+        ),
+      "Couldn't send reaction",
+    );
   }
 
   // Group participants may be addressed by a `@lid`; resolve to the canonical
   // (PN) form so contact/name lookups and phone formatting work.
   const resolvedSender = $derived(canonicalJid(message.senderJid));
 
-  // In groups, resolve the sender to a display name: verified/contact name →
+  // Groups and the status feed hold many authors, so each bubble names its own.
+  const authored = $derived(group || isStatus(message.chatJid));
+
+  // There, resolve the sender to a display name: verified/contact name →
   // pushName → formatted phone. Trigger a lazy contact fetch the first time we
   // render.
   $effect(() => {
-    if (group && !message.fromMe && message.senderJid) void ensureContact(resolvedSender);
+    if (authored && !message.fromMe && message.senderJid) void ensureContact(resolvedSender);
     // Resolve the quoted message's sender too, so the reply preview shows a name
     // rather than a bare number.
     const qs = message.quoted?.senderJid;
@@ -195,7 +198,7 @@
   class:grouped={sameSenderAsPrev}
   class:highlighted
   data-mid={message.id}
-  ondblclick={() => !isPending(message) && !message.deleted && startReply(message)}
+  ondblclick={() => canReply(message) && startReply(message)}
   oncontextmenu={onContext}
   use:trackRead={{
     chatJid: message.chatJid,
@@ -203,7 +206,7 @@
   }}
 >
   <div class="bubble" class:me={message.fromMe} class:bare={bareSticker}>
-    {#if group && !message.fromMe && !sameSenderAsPrev}
+    {#if authored && !message.fromMe && !sameSenderAsPrev}
       <div class="sender">{senderName}</div>
     {/if}
     {#if message.quoted && !message.deleted}
@@ -226,6 +229,12 @@
       {/if}
     {:else if message.deleted}
       <div class="text deleted">🚫 This message was deleted</div>
+    {:else if message.kind === "undecryptable"}
+      <div class="text muted">
+        Waiting for this message. It may take a while; you can also read it on your phone.
+      </div>
+    {:else if message.kind === "view_once"}
+      <div class="text muted">You received a view-once message. Open it on your phone.</div>
     {:else}
       {#if message.media}
         <MessageMedia media={message.media} thumbnail={message.thumbnail} />
@@ -248,10 +257,12 @@
         {/each}
       </div>
     {/if}
-    {#if !message.deleted && !isPending(message)}
+    {#if canReact(message)}
       <div class="actions">
-        <button class="react-btn" aria-label="Reply" onclick={() => startReply(message)}>↩</button>
-        {#if message.fromMe && message.text && !message.media}
+        {#if canReply(message)}
+          <button class="react-btn" aria-label="Reply" onclick={() => startReply(message)}>↩</button>
+        {/if}
+        {#if canEdit(message)}
           <button class="react-btn" aria-label="Edit" onclick={() => startEdit(message)}>✏</button>
         {/if}
         <div class="react-wrap">

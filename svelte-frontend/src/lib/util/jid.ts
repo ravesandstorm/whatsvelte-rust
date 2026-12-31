@@ -39,6 +39,11 @@ export function isBroadcastList(jid: string): boolean {
   return jid.endsWith("@broadcast") && jid !== "status@broadcast";
 }
 
+/** A conversation with one person, whose name is therefore the chat's name. */
+export function isDirect(jid: string): boolean {
+  return !isGroup(jid) && !isNewsletter(jid) && !jid.endsWith("@broadcast");
+}
+
 /** A real phone-number JID (vs group/newsletter/status/lid). */
 export function isPhone(jid: string): boolean {
   return jid.endsWith("@s.whatsapp.net") || (!jid.includes("@") && /^\d+$/.test(jid));

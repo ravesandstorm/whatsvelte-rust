@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
+  import { recordingType } from "../../lib/recording-type";
   import type { PendingAttachment, SendKind } from "../../lib/send-media";
 
   let {
@@ -50,7 +51,10 @@
   function startRecording() {
     if (!stream) return;
     chunks = [];
-    recorder = new MediaRecorder(stream);
+    const mimeType = recordingType(mode === "video" ? "video" : "voice", (t) =>
+      MediaRecorder.isTypeSupported(t),
+    );
+    recorder = new MediaRecorder(stream, { mimeType });
     recorder.ondataavailable = (e) => {
       if (e.data.size > 0) chunks.push(e.data);
     };
@@ -71,6 +75,7 @@
   }
 
   function finishRecording() {
+    // The recorder names what it really produced; WebM is only a last guess.
     const mimetype = recorder?.mimeType || (mode === "video" ? "video/webm" : "audio/webm");
     const blob = new Blob(chunks, { type: mimetype });
     const kind: SendKind = mode === "video" ? "video" : "audio";

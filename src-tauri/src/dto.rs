@@ -3,6 +3,7 @@
 //! wacore internals.
 
 use serde::Serialize;
+use whatsapp_rust::SendResult;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +21,17 @@ pub struct StatusDto {
     pub registered: bool,
     /// Our own profile name ("username"), once synced.
     pub push_name: Option<String>,
+    /// Why the connection stopped for good, when it has: "banned" | "outdated"
+    /// | "replaced" | "refused" | "stopped". Only a restart reconnects.
+    pub ended: Option<&'static str>,
+}
+
+/// A group's own name, for the groups that have one.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupNameDto {
+    pub jid: String,
+    pub name: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -30,12 +42,29 @@ pub struct PairCodeDto {
     pub code: String,
 }
 
+/// What a send put on the wire.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendResultDto {
     pub session_id: String,
+    /// The id of the stanza just sent. For an edit, reaction or revoke that is
+    /// the action's own id, not the target's: a `wa://message/refused` names it.
     pub message_id: String,
     pub to: String,
+    /// What `send_media` uploaded, so the sender's own bubble can download it.
+    /// None for every other send.
+    pub media: Option<MediaDto>,
+}
+
+impl SendResultDto {
+    pub fn new(session_id: String, result: SendResult) -> Self {
+        Self {
+            session_id,
+            message_id: result.message_id.to_string(),
+            to: result.to.to_string(),
+            media: None,
+        }
+    }
 }
 
 /// Everything needed to fetch + decrypt one media payload. All hashes/keys are
@@ -105,6 +134,8 @@ pub struct MessageDto {
     /// For an item of a media album: the id of the album's parent message.
     /// Items sharing it render as one grid.
     pub album_parent_id: Option<String>,
+    /// A channel post's server id, which reacting to it needs.
+    pub server_id: Option<u64>,
 }
 
 /// One chat row for the sidebar.
@@ -174,7 +205,12 @@ pub struct MessageUpdateDto {
     pub text: Option<String>,
     /// Who performed the update (reaction author / editor).
     pub sender_jid: Option<String>,
+    /// The same person's other address (LID or phone number), when known.
+    pub sender_alt_jid: Option<String>,
     pub from_me: bool,
+    /// A revoke the server stamped as an admin's, so it may target someone
+    /// else's message.
+    pub by_admin: bool,
     /// Unix epoch seconds.
     pub timestamp: i64,
 }

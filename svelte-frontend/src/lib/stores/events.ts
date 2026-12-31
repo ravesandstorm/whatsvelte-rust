@@ -3,8 +3,8 @@
 // UI isn't empty on a plain restart (when no HistorySync event fires).
 
 import { api, on } from "../ipc";
-import { normalizeJid } from "../util/jid";
-import { session } from "./session.svelte";
+import { formatPhone, isDirect, isGroup, normalizeJid } from "../util/jid";
+import { isOwnChat, session } from "./session.svelte";
 import {
   addHistoryMessages,
   addMessage,
@@ -13,6 +13,8 @@ import {
   applyReceipt,
   applyRevoke,
   clearMessages,
+  isAuthor,
+  refuseMessage,
   removeMessage,
   type MessageStatus,
   type UiMessage,
@@ -22,6 +24,7 @@ import {
   chatUi,
   chats,
   hydrateChat,
+  renameChat,
   setChatName,
   touchChat,
   upsertChatFromDto,
@@ -31,12 +34,14 @@ import {
   noteHistory,
   noteReadElsewhere,
   noteReadReceipt,
+  noteReadable,
   readStateReady,
   upgradeReadState,
 } from "./read.svelte";
 import { flushReceipts } from "../receipt-outbox";
+import { showToast } from "./toast.svelte";
 import { canonicalJid, clearLidMap, learnLidMapping, loadLidMap, unifyLid } from "./lid";
-import { clearNameCache, learnName, loadNameCache } from "./contacts.svelte";
+import { clearNameCache, contactFor, learnName, loadNameCache, setName } from "./contacts.svelte";
 import {
   clearAll,
   discardPending,
@@ -48,8 +53,11 @@ import {
   setAccount,
 } from "../persist";
 import type {
+  CallDto,
   ChatFlagsDto,
   ChatReadDto,
+  EndedReason,
+  GroupNameDto,
   HistoryDto,
   MessageDto,
   MessageUpdateDto,
@@ -57,6 +65,8 @@ import type {
 } from "../types";
 
 let started = false;
+/** Pause before asking again when the backend didn't say whether we're paired. */
+const STATUS_RETRY_MS = 1000;
 /** Channels are fetched once per connected session (not in history sync). */
 let newslettersLoaded = false;
 
@@ -96,6 +106,52 @@ async function maybeFetchNewsletters() {
   await fetchNewsletters();
 }
 
+/** Resolves once the saved chats are loaded. Group names wait for it, or a wrong
+ * name saved by an older build would be loaded over the right one. */
+let hydrated: () => void;
+const hydration = new Promise<void>((r) => (hydrated = r));
+
+async function applyGroupName({ jid, name }: GroupNameDto) {
+  await hydration;
+  setName(jid, name);
+  renameChat(jid, name);
+}
+
+/** The last fetch of the group names; null when none succeeded. */
+let groupNames: Promise<void> | null = null;
+/** Tells a fetch that it was superseded, or that we logged out meanwhile. */
+let groupFetch = 0;
+/** Groups looked up because a message came from one without a name. */
+const lookedUp = new Set<string>();
+
+/** Fetch every group's name, once per session unless `again`. */
+function loadGroupNames(again = false): Promise<void> {
+  if (!session.connected || (groupNames && !again)) return groupNames ?? Promise.resolve();
+  const mine = ++groupFetch;
+  groupNames = (async () => {
+    try {
+      const rows = await api.listGroups();
+      await hydration;
+      if (groupFetch !== mine) return;
+      for (const g of rows) await applyGroupName(g);
+    } catch (e) {
+      if (groupFetch === mine) groupNames = null; // the next connect retries
+      console.error("list groups failed", e);
+    }
+  })();
+  return groupNames;
+}
+
+/** A message came from `jid`: make sure we know what that group is called. We
+ * may have joined it after the names were fetched. */
+async function nameGroup(jid: string) {
+  const known = () => !!(chats.get(jid)?.name ?? contactFor(jid)?.name);
+  if (known() || lookedUp.has(jid)) return;
+  lookedUp.add(jid);
+  await loadGroupNames();
+  if (!known()) await loadGroupNames(true);
+}
+
 /** Yield to the browser so the loading screen repaints between hydration chunks.
  * Without a yield the whole IndexedDB fill runs in one synchronous burst and the
  * progress bar never gets a frame to render (the old bug: the bar was instant). */
@@ -104,6 +160,69 @@ const nextFrame = (): Promise<void> =>
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => r());
     else setTimeout(r, 0);
   });
+
+let rewrites: Promise<void> = Promise.resolve();
+
+/** A sender's address as our keys have it: bare (the LID map has no device
+ * suffixes), and in phone-number form when known. */
+function senderKey(jid: string): string {
+  return canonicalJid(normalizeJid(jid));
+}
+
+/** The key `u`'s reaction is stored under. */
+function reactorOf(u: MessageUpdateDto): string {
+  if (u.fromMe && session.jid) return normalizeJid(session.jid);
+  const key = senderKey(u.senderJid ?? "");
+  const alt = normalizeJid(u.senderAltJid ?? "");
+  return key.endsWith("@lid") && alt.endsWith("@s.whatsapp.net") ? alt : key;
+}
+
+/** Calls already announced (an offer can be delivered more than once). */
+const announcedCalls = new Set<string>();
+
+/** Calls can't be answered here, so say who is ringing. */
+async function announceCall(c: CallDto) {
+  if (announcedCalls.has(c.callId)) return;
+  announcedCalls.add(c.callId);
+  await unifyLid(normalizeJid(c.from)); // a LID alone names nobody
+  const from = senderKey(c.from);
+  const name = contactFor(from)?.name ?? c.fromName ?? formatPhone(from);
+  const kind = c.group ? "group" : c.video ? "video" : "voice";
+  showToast(`Incoming ${kind} call from ${name}. Answer it on your phone.`);
+}
+
+/** Every address the sender of `u` is known by. */
+async function senderAddresses(u: MessageUpdateDto): Promise<string[]> {
+  const known = [u.senderJid, u.senderAltJid];
+  if (u.senderJid && !u.senderAltJid && !u.fromMe) {
+    try {
+      const r = await api.resolveJid(normalizeJid(u.senderJid));
+      known.push(r.pn, r.lid);
+    } catch (e) {
+      console.error("resolve editor failed", e);
+    }
+  }
+  return known.flatMap((j) => (j ? [normalizeJid(j), senderKey(j)] : []));
+}
+
+/** Apply an edit or a delete-for-everyone. The library only checks who the
+ * sender claims wrote the target; our stored copy says who really did. Only the
+ * author may edit; the author or a group admin may delete. */
+async function applyRewrite(u: MessageUpdateDto) {
+  const addresses = await senderAddresses(u);
+  const allow = (m: UiMessage) => {
+    const ok = (u.kind === "revoke" && u.byAdmin) || isAuthor(m, u.fromMe, addresses);
+    if (!ok) console.warn(`ignored a ${u.kind} that isn't from the message's author`);
+    return ok;
+  };
+  const jid = canonicalJid(u.chatJid);
+  if (u.kind === "revoke") {
+    const senderJid = senderKey(u.senderJid ?? "");
+    applyRevoke(jid, u.targetId, { senderJid, fromMe: u.fromMe, timestamp: u.timestamp }, allow);
+  } else if (u.kind === "edit") {
+    applyEdit(jid, u.targetId, u.text, u.timestamp, allow);
+  }
+}
 
 export async function startEventBridge() {
   if (started) return;
@@ -128,9 +247,15 @@ export async function startEventBridge() {
   await on("wa://auth/paired", async () => {
     session.qrCode = null;
     session.pairCode = null;
+    session.pairError = false;
     await refreshStatus();
     if (session.jid) await setAccount(session.jid);
   });
+  await on<{ error: string }>("wa://auth/pair-error", (p) => {
+    session.pairError = true;
+    console.error("pairing failed", p.error);
+  });
+  await on<CallDto>("wa://call", (c) => void announceCall(c));
   await on("wa://auth/logged-out", async () => {
     // Manual or server-initiated logout — do a full reset so no stale state
     // (cache or device key) can survive into a re-pair.
@@ -140,8 +265,19 @@ export async function startEventBridge() {
     void (async () => {
       await refreshStatus();
       if (session.connected) void flushReceipts(); // owed from while offline
+      void loadGroupNames();
       await maybeFetchNewsletters();
     })();
+  });
+  // The library gave up reconnecting (banned, outdated, replaced, …).
+  await on<{ reason: EndedReason }>("wa://conn/ended", (p) => {
+    session.ended = p.reason;
+    session.connected = false;
+  });
+  await on<GroupNameDto>("wa://group/name", (g) => void applyGroupName(g));
+  await on<{ messageId: string; code: string }>("wa://message/refused", (r) => {
+    console.warn(`message refused by the server (${r.code})`);
+    refuseMessage(r.messageId);
   });
 
   await on<MessageDto>("wa://message", (m) => {
@@ -151,8 +287,8 @@ export async function startEventBridge() {
     const cm = canonicalMessage(m);
     if (isBlankMessage(cm)) return; // protocol traffic: nothing to show
     const jid = cm.chatJid;
-    const senderJid = cm.senderJid;
     const isNew = addMessage(cm);
+    noteReadable(cm);
     touchChat(jid, cm.text, cm.timestamp);
     if (isNew) {
       if (!cm.fromMe) noteArrival(cm);
@@ -161,15 +297,15 @@ export async function startEventBridge() {
       else noteReadElsewhere(jid, cm.timestamp);
     }
     if (cm.pushName && !cm.fromMe) {
-      setChatName(jid, cm.pushName);
-      // Learn the *sender's* name too (matters for group participants, where the
-      // sender JID differs from the chat JID) and persist it across restarts.
-      learnName(senderJid || jid, cm.pushName);
+      // The sender's name is the chat's name only in a 1:1 chat.
+      if (isDirect(jid)) setChatName(jid, cm.pushName);
+      learnSenderName(cm);
     }
+    if (isGroup(jid)) void nameGroup(jid);
     // Learn the mapping (and merge any pre-existing split) for next time — for
     // both the chat JID and the participant sender JID.
     void unifyLid(m.chatJid);
-    if (m.senderJid && m.senderJid !== m.chatJid) void unifyLid(m.senderJid);
+    if (m.senderJid && m.senderJid !== m.chatJid) void unifyLid(normalizeJid(m.senderJid));
   });
 
   await on<HistoryDto>("wa://history", (h) => {
@@ -182,11 +318,12 @@ export async function startEventBridge() {
     }
     const messages = h.messages.map((m) => {
       const cm = canonicalMessage(m);
-      if (m.pushName && !m.fromMe) learnName(cm.senderJid || cm.chatJid, m.pushName);
-      if (m.senderJid && m.senderJid !== m.chatJid) void unifyLid(m.senderJid);
+      if (m.pushName && !m.fromMe) learnSenderName(cm);
+      if (m.senderJid && m.senderJid !== m.chatJid) void unifyLid(normalizeJid(m.senderJid));
       return cm;
     });
     addHistoryMessages(messages);
+    messages.forEach(noteReadable);
     const byChat = new Map<string, UiMessage[]>();
     for (const m of messages) {
       if (isBlankMessage(m)) continue;
@@ -231,21 +368,20 @@ export async function startEventBridge() {
   });
 
   await on<MessageUpdateDto>("wa://message/update", (u) => {
-    const jid = canonicalJid(u.chatJid);
-    const senderJid = canonicalJid(u.senderJid ?? "");
-    if (u.kind === "revoke") {
-      applyRevoke(jid, u.targetId, {
-        senderJid,
-        fromMe: u.fromMe,
-        timestamp: u.timestamp,
-      });
-    } else if (u.kind === "edit") {
-      applyEdit(jid, u.targetId, u.text, u.timestamp);
-    } else if (u.kind === "reaction") {
-      applyReaction(jid, u.targetId, normalizeJid(senderJid), u.text ?? "");
+    if (u.kind === "reaction") {
+      const reactor = reactorOf(u);
+      const sender = normalizeJid(u.senderJid ?? "");
+      const same = (key: string) =>
+        key === sender || senderKey(key) === reactor || (u.fromMe && isOwnChat(key));
+      applyReaction(canonicalJid(u.chatJid), u.targetId, reactor, u.text ?? "", same);
+    } else {
+      // One at a time, so a slow address lookup can't reorder them.
+      rewrites = rewrites
+        .then(() => applyRewrite(u))
+        .catch((e) => console.error("message update failed", e));
     }
     void unifyLid(u.chatJid);
-    if (u.senderJid && u.senderJid !== u.chatJid) void unifyLid(u.senderJid);
+    if (u.senderJid && u.senderJid !== u.chatJid) void unifyLid(normalizeJid(u.senderJid));
   });
 
   // A "delete for me" synced from another linked device (or our own re-sync) —
@@ -259,7 +395,13 @@ export async function startEventBridge() {
   //    (reported as `registered`): IK ⇒ logged in, XX ⇒ logged out. It's a local
   //    DB read, so it's known even offline — we never log out a registered user
   //    just because the connection hasn't come up yet.
+  //    No answer (the backend may still be busy) says neither: ask again, and
+  //    wipe nothing meanwhile.
   await refreshStatus();
+  while (!session.statusKnown) {
+    await new Promise((r) => setTimeout(r, STATUS_RETRY_MS));
+    await refreshStatus();
+  }
 
   // 3. Reconcile IndexedDB against the handshake truth.
   try {
@@ -345,6 +487,7 @@ export async function startEventBridge() {
     console.error("hydrate from cache failed", e);
   }
   readStateReady();
+  hydrated();
 
   // 4. From now on, mirror store changes to IndexedDB. Enabling flushes the
   //    chat rows plus any message writes queued during hydration (live events
@@ -356,13 +499,22 @@ export async function startEventBridge() {
   // If we're already connected at boot, seed the Channels section now (a later
   // wa://conn/state would also trigger this, but at startup it may not fire).
   void maybeFetchNewsletters();
+  void loadGroupNames();
+}
+
+/** Remember the name a message's sender goes by, across restarts. */
+function learnSenderName(m: UiMessage) {
+  const sender = m.senderJid || (isDirect(m.chatJid) ? m.chatJid : null);
+  if (sender && isDirect(sender)) learnName(sender, m.pushName);
 }
 
 /** Re-key a message to its canonical (LID→PN) chat/sender, remembering the
  * original addressing for protocol actions on it. */
 function canonicalMessage(m: MessageDto): UiMessage {
   const jid = canonicalJid(m.chatJid);
-  const senderJid = canonicalJid(m.senderJid);
+  // Left as sent unless the sender has a phone-number form.
+  const bare = normalizeJid(m.senderJid);
+  const senderJid = canonicalJid(bare) === bare ? m.senderJid : canonicalJid(bare);
   if (jid === m.chatJid && senderJid === m.senderJid) return m;
   const out: UiMessage = { ...m, chatJid: jid, senderJid };
   if (jid !== m.chatJid) out.wireChatJid = m.chatJid;
@@ -379,7 +531,9 @@ export async function refreshStatus() {
     session.lid = s.lid;
     if (s.lid && s.jid) learnLidMapping(s.lid, s.jid);
     session.registered = s.registered;
+    session.statusKnown = true;
     session.pushName = s.pushName;
+    session.ended = s.ended ?? null;
   } catch (e) {
     console.error("auth_status failed", e);
   }
@@ -391,11 +545,14 @@ export async function refreshStatus() {
 export async function resetAll() {
   session.loggedIn = false;
   session.connected = false;
+  session.ended = null;
   session.registered = false;
+  session.statusKnown = true;
   session.clientDead = false;
   session.jid = null;
   session.lid = null;
   session.pushName = null;
+  session.pairError = false;
   session.hydrating = false;
   session.hydrateTotal = 0;
   session.hydrateDone = 0;
@@ -405,6 +562,10 @@ export async function resetAll() {
     historySyncTimer = null;
   }
   newslettersLoaded = false;
+  groupNames = null;
+  groupFetch++;
+  lookedUp.clear();
+  announcedCalls.clear();
   chats.clear();
   clearMessages();
   discardPending();

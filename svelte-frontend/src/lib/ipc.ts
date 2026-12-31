@@ -9,9 +9,11 @@ import type {
   ChatDto,
   ContactDto,
   Envelope,
+  GroupNameDto,
   MediaDescriptorDto,
   MediaSendOptions,
   PairCodeDto,
+  ReadUpTo,
   ResolveJidDto,
   SendResultDto,
   StatusDto,
@@ -27,6 +29,8 @@ export const api = {
   disconnect: () => invoke<void>("disconnect", {}),
   /** Channels (newsletters) this account follows — for the Channels section. */
   listNewsletters: () => invoke<ChatDto[]>("list_newsletters", {}),
+  /** Names of every group this account is in. */
+  listGroups: () => invoke<GroupNameDto[]>("list_groups", {}),
   logout: () => invoke<void>("auth_logout", {}),
   resetSession: () => invoke<void>("reset_session", {}),
   sendText: (jid: string, text: string) =>
@@ -38,12 +42,14 @@ export const api = {
     quotedSender: string,
     quotedText: string | null,
   ) => invoke<SendResultDto>("send_reply", { jid, text, quotedId, quotedSender, quotedText }),
+  // Edits, deletes-for-everyone and reactions resolve to the id of the action
+  // itself (not of the target message): a later wa://message/refused names it.
   editMessage: (jid: string, originalId: string, newText: string) =>
     invoke<SendResultDto>("edit_message", { jid, originalId, newText }),
   /** Delete for everyone (revoke). `participant` is null for your own message,
    * else the original sender's JID when revoking as a group admin. */
   revokeMessage: (jid: string, messageId: string, participant: string | null) =>
-    invoke<void>("revoke_message", { jid, messageId, participant }),
+    invoke<SendResultDto>("revoke_message", { jid, messageId, participant }),
   /** Delete locally only ("delete for me"). */
   deleteForMe: (
     jid: string,
@@ -58,14 +64,25 @@ export const api = {
     fromMe: boolean,
     emoji: string,
     participant: string | null,
-  ) => invoke<void>("send_reaction", { jid, targetId, fromMe, emoji, participant }),
+    /** A channel post's server id; with null the backend looks it up. */
+    serverId: number | null,
+  ) =>
+    invoke<SendResultDto>("send_reaction", {
+      jid,
+      targetId,
+      fromMe,
+      emoji,
+      participant,
+      serverId,
+    }),
   // Both "read" signals are gated here, the last stop before the wire, so no
   // caller can leak a read while the user has read receipts turned off:
   // `markRead` syncs "chat read" to the server (and from there to the phone),
   // `markReadMessages` sends blue ticks to the sender. Local unread state is
   // still cleared by the callers either way.
-  markRead: (jid: string) =>
-    settings.sendReadReceipts ? invoke<void>("mark_read", { jid }) : Promise.resolve(),
+  // `upTo` limits a late "chat read" to what had been seen by then.
+  markRead: (jid: string, upTo: ReadUpTo | null = null) =>
+    settings.sendReadReceipts ? invoke<void>("mark_read", { jid, upTo }) : Promise.resolve(),
   markReadMessages: (jid: string, sender: string | null, messageIds: string[]) =>
     settings.sendReadReceipts
       ? invoke<void>("mark_read_messages", { jid, sender, messageIds })

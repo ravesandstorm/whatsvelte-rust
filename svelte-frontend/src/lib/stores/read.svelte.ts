@@ -1,11 +1,11 @@
 // What's unread, applied to the chat list. The rules are in lib/read-state.ts;
 // this is where they meet live events, history sync, storage and receipts.
 
-import { api } from "../ipc";
 import { getPersistedMessage, loadLatestMessages, schedulePersistChats } from "../persist";
 import * as rs from "../read-state";
-import { queueReceipts } from "../receipt-outbox";
+import { queueMarkRead, queueReceipts } from "../receipt-outbox";
 import { isGroup, isStatus } from "../util/jid";
+import { isPlaceholder } from "../util/placeholder";
 import { chats, chatUi, currentChatKey } from "./chats.svelte";
 import type { UiMessage } from "./messages.svelte";
 
@@ -15,6 +15,7 @@ function refOf(m: UiMessage): rs.UnreadRef {
   const ref: rs.UnreadRef = { id: m.id, t: m.timestamp };
   if (m.wireChatJid) ref.chat = m.wireChatJid;
   if (isGroup(m.chatJid) || isStatus(m.chatJid)) ref.sender = m.wireSenderJid ?? m.senderJid;
+  if (isPlaceholder(m)) ref.unreadable = true;
   return ref;
 }
 
@@ -80,6 +81,18 @@ export function noteArrival(m: UiMessage) {
   });
 }
 
+/** The real `m` is here: if only its placeholder was, it can now be read. */
+export function noteReadable(m: UiMessage) {
+  if (isPlaceholder(m)) return;
+  whenReady(() => {
+    const jid = currentChatKey(m.chatJid);
+    const c = chats.get(jid);
+    if (!c?.unreadRefs?.some((r) => r.id === m.id && r.unreadable)) return;
+    const unreadRefs = c.unreadRefs.map((r) => (r.id === m.id ? { ...r, unreadable: undefined } : r));
+    apply(jid, { ...c, unreadRefs });
+  });
+}
+
 /** At or before the cutoff: a stored copy means it was dealt with already;
  * none means it is late, and as unread as any other. */
 async function checkLate(jid: string, m: UiMessage) {
@@ -113,8 +126,8 @@ function finishReading(jid: string, s: rs.ReadState) {
   apply(jid, state);
   // A status receipt tells its author "viewed": owed only for those actually
   // seen on screen (markSeen), not for ones skipped on the way down.
-  if (!isStatus(jid)) queueReceipts(jid, toAck);
-  api.markRead(jid).catch((e) => console.error("markRead failed", e));
+  if (!isStatus(jid)) queueReceipts(jid, toAck.filter((r) => !r.unreadable));
+  queueMarkRead(jid);
 }
 
 /** The user has caught up on `jid`: everything in it is read. */
@@ -126,7 +139,8 @@ export function markChatRead(jid: string) {
 /** These messages were on screen, in a focused window. */
 export function markSeen(jid: string, ids: string[]) {
   const c = chats.get(jid);
-  const res = c && rs.markSeen(c, ids);
+  const hidden = new Set(c?.unreadRefs?.filter((r) => r.unreadable).map((r) => r.id));
+  const res = c && rs.markSeen(c, ids.filter((id) => !hidden.has(id)));
   if (!res) return;
   apply(jid, res.state);
   queueReceipts(jid, res.toAck);

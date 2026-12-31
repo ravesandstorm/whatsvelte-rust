@@ -8,6 +8,26 @@ export interface StatusDto {
   lid: string | null;
   registered: boolean;
   pushName: string | null;
+  /** Why the connection stopped for good, if it did. */
+  ended: EndedReason | null;
+}
+
+/** Only a restart reconnects after any of these. */
+export type EndedReason = "banned" | "outdated" | "replaced" | "refused" | "stopped";
+
+/** A group's own name. */
+export interface GroupNameDto {
+  jid: string;
+  name: string;
+}
+
+/** How far a chat had been read, and the last message that covers. */
+export interface ReadUpTo {
+  /** Epoch seconds. */
+  time: number;
+  messageId?: string;
+  fromMe?: boolean;
+  participant?: string | null;
 }
 
 export interface PairCodeDto {
@@ -19,6 +39,8 @@ export interface SendResultDto {
   sessionId: string;
   messageId: string;
   to: string;
+  /** What a media send uploaded; null for other sends. */
+  media?: MediaDto | null;
 }
 
 export interface MediaDescriptorDto {
@@ -77,7 +99,8 @@ export interface MessageDto {
   text: string | null;
   /** "text" | "image" | "video" | "audio" | "document" | "sticker"
    * | "buttons" | "list" | "interactive" | "template" | "poll" | "order"
-   * | "product" | "contact" | "location" | "other" */
+   * | "product" | "contact" | "location" | "other"
+   * | "undecryptable" | "view_once" (placeholders, see util/placeholder.ts) */
   kind: string;
   /** base64 JPEG thumbnail, when present. */
   thumbnail: string | null;
@@ -87,6 +110,9 @@ export interface MessageDto {
   quoted: QuotedDto | null;
   /** For an item of a media album: the album's parent message id. */
   albumParentId?: string | null;
+  /** A channel post's server id (reactions name it); null for everything else
+   * and for posts saved by older builds. */
+  serverId?: number | null;
 }
 
 export interface ChatDto {
@@ -131,8 +157,21 @@ export interface MessageUpdateDto {
   kind: string;
   text: string | null;
   senderJid: string | null;
+  /** The same person's other address (LID or phone number), when known. */
+  senderAltJid: string | null;
   fromMe: boolean;
+  /** A revoke the server stamped as an admin's. */
+  byAdmin: boolean;
   timestamp: number;
+}
+
+/** A live incoming call offer (wa://call). */
+export interface CallDto {
+  callId: string;
+  from: string;
+  fromName: string | null;
+  video: boolean;
+  group: boolean;
 }
 
 export interface ResolveJidDto {

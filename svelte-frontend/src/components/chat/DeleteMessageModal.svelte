@@ -1,15 +1,15 @@
 <script lang="ts">
   import {
-    applyRevoke,
     isPending,
     protoChatJid,
-    protoSenderJid,
+    protoParticipant,
     removeMessage,
     restoreMessage,
     type UiMessage,
   } from "../../lib/stores/messages.svelte";
+  import { sendAction } from "../../lib/stores/refusals";
+  import { isPlaceholder } from "../../lib/util/placeholder";
   import { showToast } from "../../lib/stores/toast.svelte";
-  import { isGroup } from "../../lib/util/jid";
   import { api } from "../../lib/ipc";
 
   let { message, onclose }: { message: UiMessage; onclose: () => void } = $props();
@@ -17,7 +17,9 @@
   // A bubble the server never accepted exists only here: dismiss it locally.
   const localOnly = $derived(isPending(message));
   // Revoke-for-everyone only makes sense for our own, not-yet-deleted messages.
-  const canDeleteEveryone = $derived(message.fromMe && !message.deleted && !localOnly);
+  const canDeleteEveryone = $derived(
+    message.fromMe && !message.deleted && !localOnly && !isPlaceholder(message),
+  );
 
   async function deleteForMe() {
     onclose();
@@ -29,7 +31,7 @@
         protoChatJid(before),
         before.id,
         before.fromMe,
-        isGroup(before.chatJid) && !before.fromMe ? protoSenderJid(before) : null,
+        protoParticipant(before),
         before.timestamp,
       );
     } catch (e) {
@@ -42,14 +44,12 @@
   async function deleteForEveryone() {
     onclose();
     const before = message;
-    applyRevoke(before.chatJid, before.id); // optimistic tombstone
-    try {
-      await api.revokeMessage(protoChatJid(before), before.id, null);
-    } catch (e) {
-      console.error("revoke failed", e);
-      restoreMessage(before);
-      showToast("Couldn't delete the message for everyone");
-    }
+    await sendAction(
+      before,
+      { kind: "revoke" },
+      () => api.revokeMessage(protoChatJid(before), before.id, null),
+      "Couldn't delete the message for everyone",
+    );
   }
 </script>
 
