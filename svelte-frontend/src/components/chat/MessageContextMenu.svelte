@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { isPending, type UiMessage } from "../../lib/stores/messages.svelte";
+  import { canEdit, canReply, isPending, type UiMessage } from "../../lib/stores/messages.svelte";
   import { startReply, startEdit } from "../../lib/stores/compose.svelte";
 
   let {
@@ -19,10 +19,8 @@
   // A bubble the server hasn't accepted has no real id to act on; a failed one
   // can only be dismissed locally.
   const pending = $derived(isPending(message));
-  const canReply = $derived(!message.deleted && !pending);
-  const canEdit = $derived(
-    message.fromMe && !!message.text && !message.media && !message.deleted && !pending,
-  );
+  const replyable = $derived(canReply(message));
+  const editable = $derived(canEdit(message));
   const canDelete = $derived(!message.deleted && (!pending || message.status === "failed"));
 
   // Keep the menu on-screen (approximate menu box ~ 210x150).
@@ -53,10 +51,10 @@
 />
 
 <div class="menu" style="left:{px}px; top:{py}px" role="menu" tabindex="-1">
-  {#if canReply}
+  {#if replyable}
     <button role="menuitem" onclick={reply}>Reply</button>
   {/if}
-  {#if canEdit}
+  {#if editable}
     <button role="menuitem" onclick={edit}>Edit</button>
   {/if}
   {#if canDelete}
@@ -67,7 +65,8 @@
 <style>
   .menu {
     position: fixed;
-    z-index: 1000;
+    /* Above toasts (2000), which would otherwise swallow its clicks. */
+    z-index: 2100;
     min-width: 190px;
     padding: 5px;
     background: var(--wa-panel-2);

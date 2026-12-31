@@ -8,6 +8,7 @@
     type UiMessage,
   } from "../../lib/stores/messages.svelte";
   import { sendAction } from "../../lib/stores/refusals";
+  import { isPlaceholder } from "../../lib/util/placeholder";
   import { showToast } from "../../lib/stores/toast.svelte";
   import { api } from "../../lib/ipc";
 
@@ -16,7 +17,9 @@
   // A bubble the server never accepted exists only here: dismiss it locally.
   const localOnly = $derived(isPending(message));
   // Revoke-for-everyone only makes sense for our own, not-yet-deleted messages.
-  const canDeleteEveryone = $derived(message.fromMe && !message.deleted && !localOnly);
+  const canDeleteEveryone = $derived(
+    message.fromMe && !message.deleted && !localOnly && !isPlaceholder(message),
+  );
 
   async function deleteForMe() {
     onclose();

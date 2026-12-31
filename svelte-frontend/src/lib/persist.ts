@@ -19,6 +19,7 @@
 
 import { chats, type Chat } from "./stores/chats.svelte";
 import type { UiMessage } from "./stores/messages.svelte";
+import { isPlaceholder, replaced, supersedes } from "./util/placeholder";
 
 const DB_NAME = "whatsvelte";
 // v1: one `messages` row per chat ({ jid, items: UiMessage[] }).
@@ -233,13 +234,24 @@ function pendingFor(jid: string, beforeTs: number | undefined): UiMessage[] {
   return out;
 }
 
+/** Which of two copies of a message to keep: `next`, unless a placeholder is
+ * involved, where the real one wins and keeps the stand-in's place. */
+function pickCopy(old: UiMessage, next: UiMessage): UiMessage {
+  if (old.deleted && isPlaceholder(old)) return old; // deleted before it could be read
+  if (supersedes(next, old)) return replaced(old, next);
+  return supersedes(old, next) ? old : next;
+}
+
 /** Merge persisted rows with unflushed puts (pending wins), keep the newest
  * `limit`, oldest-first. */
 function mergePending(rows: UiMessage[], extra: UiMessage[], limit: number): UiMessage[] {
   if (!extra.length) return rows;
   const byId = new Map<string, UiMessage>();
   for (const m of rows) byId.set(m.id, m);
-  for (const m of extra) byId.set(m.id, m);
+  for (const m of extra) {
+    const row = byId.get(m.id);
+    byId.set(m.id, row ? pickCopy(row, m) : m);
+  }
   const all = [...byId.values()].sort((a, b) => a.timestamp - b.timestamp);
   return all.slice(Math.max(0, all.length - limit));
 }
@@ -285,7 +297,11 @@ async function movePersistedChatImpl(fromJid: string, toJid: string): Promise<vo
     if (op.op !== "del" && op.m.chatJid === fromJid) {
       pending.delete(k);
       const m = { ...op.m, chatJid: toJid, wireChatJid: op.m.wireChatJid ?? fromJid };
-      pending.set(pendingKey(toJid, m.id), { op: op.op, m });
+      const key = pendingKey(toJid, m.id);
+      const there = pending.get(key);
+      const kept = there && there.op !== "del" ? pickCopy(there.m, m) : m;
+      // An insert would do nothing over the stored row a full write was for.
+      pending.set(key, { op: there?.op === "put" ? "put" : op.op, m: kept });
     } else if (op.op === "del" && op.chatJid === fromJid) {
       pending.delete(k);
     }
@@ -300,7 +316,11 @@ async function movePersistedChatImpl(fromJid: string, toJid: string): Promise<vo
       const cursor = cursorReq.result;
       if (!cursor) return;
       const row = cursor.value as UiMessage;
-      msgs.put({ ...row, chatJid: toJid, wireChatJid: row.wireChatJid ?? fromJid });
+      const moved = { ...row, chatJid: toJid, wireChatJid: row.wireChatJid ?? fromJid };
+      const there = msgs.get([toJid, row.id]);
+      there.onsuccess = () => {
+        msgs.put(there.result ? pickCopy(there.result as UiMessage, moved) : moved);
+      };
       cursor.delete();
       cursor.continue();
     };
@@ -346,7 +366,8 @@ export async function setAccount(jid: string | null): Promise<void> {
 // --- Debounced per-message writes -----------------------------------------
 
 // "put" replaces the stored record; "add" inserts only if no record exists
-// (new arrivals, so a redelivered old message can't clobber its stored copy).
+// (new arrivals, so a redelivered old message can't clobber its stored copy),
+// or if the stored one is a placeholder for it.
 type PendingOp =
   | { op: "put"; m: UiMessage }
   | { op: "add"; m: UiMessage }
@@ -419,12 +440,18 @@ export function persistMessage(m: UiMessage) {
   scheduleFlushMessages();
 }
 
-/** Queue an insert-only write: a no-op if the message is already stored. */
+/** Queue an insert-only write: a no-op if the message is already stored,
+ * except over a placeholder for it. */
 export function persistMessageInsert(m: UiMessage) {
   if (!persistable(m)) return;
   const k = pendingKey(m.chatJid, m.id);
-  if (pending.get(k)?.op === "put") return; // a full write is already queued
-  pending.set(k, { op: "add", m });
+  const queued = pending.get(k);
+  if (queued?.op === "put") {
+    // A full write is already queued; only a placeholder's gives way.
+    if (supersedes(m, queued.m)) pending.set(k, { op: "put", m: replaced(queued.m, m) });
+  } else {
+    pending.set(k, { op: "add", m: queued?.op === "add" ? pickCopy(queued.m, m) : m });
+  }
   scheduleFlushMessages();
 }
 
@@ -490,15 +517,18 @@ async function patchPersistedMessageImpl(
     // The put is issued from the get's promise continuation, which runs while
     // the transaction is still active.
     const stored = (await reqResult(store.get([chatJid, id]))) as UiMessage | undefined;
-    // A queued insert-only write only matters when nothing is stored yet.
-    const current = stored ?? (queued?.op === "add" ? queued.m : undefined);
+    // A queued insert-only write only matters when nothing is stored yet, or
+    // what is stored is its placeholder.
+    const added = queued?.op === "add" ? queued.m : undefined;
+    const recovered = !!stored && !!added && supersedes(added, stored);
+    const current = recovered ? replaced(stored!, added!) : (stored ?? added);
     if (stored && queued?.op === "add") pending.delete(k);
     if (!current) {
       await done;
       return undefined;
     }
     const next = fn(current);
-    if (next) store.put(toRecord(next));
+    if (next || recovered) store.put(toRecord(next ?? current));
     await done;
     return next ?? current;
   } catch (e) {
@@ -533,6 +563,15 @@ export async function flushPendingWrites(): Promise<void> {
   await track(flushMessages());
 }
 
+/** `m` couldn't be inserted: it still replaces a placeholder for it. */
+function upgradePlaceholder(store: IDBObjectStore, m: UiMessage) {
+  const req = store.get([m.chatJid, m.id]);
+  req.onsuccess = () => {
+    const stored = req.result as UiMessage | undefined;
+    if (stored && supersedes(m, stored)) store.put(replaced(stored, m));
+  };
+}
+
 async function flushMessages() {
   const ops = [...pending.values()];
   pending.clear();
@@ -548,10 +587,12 @@ async function flushMessages() {
         else if (op.op === "add") {
           // Already stored → ConstraintError; swallow it so the rest of the
           // transaction still commits.
-          const req = store.add(toRecord(op.m));
+          const record = toRecord(op.m);
+          const req = store.add(record);
           req.onerror = (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
+            upgradePlaceholder(store, record);
           };
         } else store.delete([op.chatJid, op.id]);
       }

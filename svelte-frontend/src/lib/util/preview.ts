@@ -28,6 +28,10 @@ export function mediaLabel(kind: string): string {
       return "👤 Contact";
     case "location":
       return "📍 Location";
+    case "undecryptable":
+      return "Waiting for this message";
+    case "view_once":
+      return "View-once message";
     default:
       return "Message";
   }

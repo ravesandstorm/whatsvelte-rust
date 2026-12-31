@@ -7,8 +7,9 @@
 // message that is no longer resident are applied straight to IndexedDB.
 
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
-import type { MessageDto, QuotedDto } from "../types";
+import type { MediaDto, MessageDto, QuotedDto } from "../types";
 import { isGroup, isStatus, normalizeJid } from "../util/jid";
+import { isPlaceholder, replaced, supersedes } from "../util/placeholder";
 import {
   getPersistedMessage,
   isBlankMessage,
@@ -40,6 +41,21 @@ export interface UiMessage extends MessageDto {
  * id, so it can't be reacted to, replied to, edited or deleted remotely. */
 export function isPending(m: UiMessage): boolean {
   return m.id.startsWith("tmp-") || m.status === "sending" || m.status === "failed";
+}
+
+/** Whether `m` is an accepted, live message that can be acted on. */
+export function canReact(m: UiMessage): boolean {
+  return !isPending(m) && !m.deleted && !isPlaceholder(m);
+}
+
+/** Replies are written in the composer, which the status feed doesn't have. */
+export function canReply(m: UiMessage): boolean {
+  return canReact(m) && !isStatus(m.chatJid);
+}
+
+/** Only our own text can be edited (in the composer too). */
+export function canEdit(m: UiMessage): boolean {
+  return canReply(m) && m.fromMe && !!m.text && !m.media;
 }
 
 /** The chat JID to address protocol actions on `m` to. */
@@ -141,7 +157,11 @@ export function addMessage(msgToAdd: UiMessage): boolean {
     const dupIdx = arr.findIndex((x) => x.id === msgToAdd.id);
     if (dupIdx >= 0) {
       const existing = arr[dupIdx];
-      if (msgToAdd.media && !existing.media) {
+      if (supersedes(msgToAdd, existing)) {
+        arr[dupIdx] = replaced(existing, msgToAdd);
+        persistMessage(arr[dupIdx]);
+        commit(msgToAdd.chatJid, arr);
+      } else if (msgToAdd.media && !existing.media) {
         arr[dupIdx] = { ...existing, media: msgToAdd.media, thumbnail: msgToAdd.thumbnail ?? existing.thumbnail };
         persistMessage(arr[dupIdx]);
         commit(msgToAdd.chatJid, arr);
@@ -181,7 +201,7 @@ export function addMessage(msgToAdd: UiMessage): boolean {
  * Only the resident tail is checked for duplicates, so a server redelivery of
  * an older message looks new. Its write is insert-only (the stored copy wins);
  * here the in-memory bubble also adopts the stored copy, so status, reactions
- * and edits aren't reset on screen.
+ * and edits aren't reset on screen. A stored placeholder loses to the real one.
  */
 async function adoptStored(fresh: UiMessage) {
   const stored = await getPersistedMessage(fresh.chatJid, fresh.id);
@@ -189,12 +209,15 @@ async function adoptStored(fresh: UiMessage) {
   const arr = messagesByChat.get(fresh.chatJid);
   const idx = arr ? arr.findIndex((m) => m.id === fresh.id) : -1;
   if (!arr || idx < 0 || arr[idx] !== fresh) return; // changed meanwhile
-  arr[idx] = {
-    ...stored,
-    media: stored.media ?? fresh.media,
-    thumbnail: stored.thumbnail ?? fresh.thumbnail,
-  };
-  if (arr[idx].media !== stored.media) persistMessage(arr[idx]);
+  const recovered = supersedes(fresh, stored);
+  arr[idx] = recovered
+    ? replaced(stored, fresh)
+    : {
+        ...stored,
+        media: stored.media ?? fresh.media,
+        thumbnail: stored.thumbnail ?? fresh.thumbnail,
+      };
+  if (recovered || arr[idx].media !== stored.media) persistMessage(arr[idx]);
   commit(fresh.chatJid, arr);
 }
 
@@ -214,10 +237,23 @@ export function addHistoryMessages(list: MessageDto[], opts: { persist?: boolean
       seen = new Set(arr.map((x) => x.id));
       touched.set(m.chatJid, seen);
     }
-    if (m.id && seen.has(m.id)) continue;
+    if (m.id && seen.has(m.id)) {
+      const i = arr.findIndex((x) => x.id === m.id);
+      if (supersedes(m, arr[i])) {
+        arr[i] = replaced(arr[i], m);
+        if (persist) persistMessage(arr[i]);
+      }
+      continue;
+    }
     arr.push(m);
     if (m.id) seen.add(m.id);
-    if (persist) persistMessage(m);
+    if (!persist) continue;
+    if (!isPlaceholder(m)) persistMessage(m);
+    else {
+      // The saved history may already hold the real message.
+      persistMessageInsert(m);
+      if (!exhausted.has(m.chatJid)) void adoptStored(m);
+    }
   }
   for (const jid of touched.keys()) commit(jid, messagesByChat.get(jid)!);
 }
@@ -268,7 +304,16 @@ export function addOptimisticMedia(
   return tempId;
 }
 
-export function confirmOptimistic(jid: string, tempId: string, realId: string) {
+/** The send succeeded. `media` (what was uploaded) lets the attachment be
+ * opened again; `caption` then replaces the optimistic text, which may be a
+ * generated label that the media itself now shows. */
+export function confirmOptimistic(
+  jid: string,
+  tempId: string,
+  realId: string,
+  media: MediaDto | null = null,
+  caption: string | null = null,
+) {
   const arr = messagesByChat.get(jid);
   if (!arr) return;
   const idx = arr.findIndex((x) => x.id === tempId);
@@ -284,7 +329,7 @@ export function confirmOptimistic(jid: string, tempId: string, realId: string) {
   const refused = early === "failed";
   const status: MessageStatus =
     early && (refused || STATUS_RANK[early] > STATUS_RANK.sent) ? early : "sent";
-  arr[idx] = { ...arr[idx], id: realId, status };
+  arr[idx] = { ...arr[idx], id: realId, status, ...(media ? { media, text: caption } : {}) };
   persistMessage(arr[idx]);
   commit(jid, arr);
   if (refused) showToast(REFUSED);
@@ -445,8 +490,13 @@ export function mergeMessages(fromJid: string, toJid: string) {
   const to = messagesByChat.get(toJid) ?? [];
   const seen = new Set(to.map((m) => m.id));
   for (const m of from) {
-    if (m.id && seen.has(m.id)) continue;
-    to.push({ ...m, chatJid: toJid, wireChatJid: m.wireChatJid ?? fromJid });
+    const moved = { ...m, chatJid: toJid, wireChatJid: m.wireChatJid ?? fromJid };
+    if (m.id && seen.has(m.id)) {
+      const i = to.findIndex((x) => x.id === m.id);
+      if (supersedes(moved, to[i])) to[i] = replaced(to[i], moved);
+      continue;
+    }
+    to.push(moved);
     if (m.id) seen.add(m.id);
   }
   // The merged-in rows may predate what's resident for `toJid`.
@@ -564,16 +614,20 @@ export function applyEdit(
   });
 }
 
-/** Add/remove a reaction (empty emoji removes the reactor's reaction). */
+/** Add/remove a reaction (empty emoji removes the reactor's reaction).
+ * `isReactor` recognises the same person under another address, which an
+ * earlier reaction of theirs may be stored under. */
 export function applyReaction(
   jid: string,
   targetId: string,
   reactor: string,
   emoji: string,
+  isReactor: (key: string) => boolean = () => false,
 ) {
   updateMessage(jid, targetId, (m) => {
     reactedElsewhere(jid, targetId, reactor, emoji);
     const reactions = { ...(m.reactions ?? {}) };
+    for (const key of Object.keys(reactions)) if (isReactor(key)) delete reactions[key];
     if (emoji) reactions[reactor] = emoji;
     else delete reactions[reactor];
     return { ...m, reactions };
