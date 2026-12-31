@@ -31,6 +31,14 @@
             <p>The connection closed. Please <b>restart the application</b> to get a fresh QR code.</p>
           </div>
         </div>
+      {:else if session.pairError}
+        <div class="restart" role="alert">
+          <span class="restart-icon">⚠</span>
+          <div>
+            <strong>Couldn't link this device.</strong>
+            <p>Try scanning the code again.</p>
+          </div>
+        </div>
       {/if}
     </section>
 

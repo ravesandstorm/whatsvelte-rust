@@ -27,7 +27,14 @@ pub(super) fn outgoing(event: &Event) -> Option<Outgoing> {
             ));
         }
         Event::PairSuccess(_) => "wa://auth/paired",
-        Event::PairError(_) => "wa://auth/pair-error",
+        // Only the reason: the event also carries the account's ids.
+        Event::PairError(e) => {
+            return Some(Outgoing::new(
+                "wa://auth/pair-error",
+                "PairError",
+                json!({ "error": e.error }),
+            ));
+        }
         Event::LoggedOut(_) => "wa://auth/logged-out",
         Event::Connected(_) | Event::Disconnected(_) => "wa://conn/state",
         Event::StreamError(_) | Event::ConnectFailure(_) | Event::TemporaryBan(_) => {
@@ -43,7 +50,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use whatsapp_rust::wacore::types::events::{Connected, PairingCode, PairingQrCode};
+    use whatsapp_rust::wacore::types::events::{Connected, PairError, PairingCode, PairingQrCode};
 
     #[test]
     fn pairing_events_keep_the_flat_shape() {
@@ -67,6 +74,22 @@ mod tests {
             assert_eq!((out.topic, out.kind.as_str()), (topic, kind));
             assert_eq!(out.payload, json!({ "code": code, "timeoutSecs": secs }));
         }
+    }
+
+    #[test]
+    fn pair_error_carries_only_the_reason() {
+        let event = Event::PairError(
+            PairError::builder()
+                .id("15550001111@s.whatsapp.net".parse().unwrap())
+                .lid("100000000000001@lid".parse().unwrap())
+                .business_name("Shop".into())
+                .platform("android".into())
+                .error("bad signature".into())
+                .build(),
+        );
+        let out = outgoing(&event).unwrap();
+        assert_eq!((out.topic, out.kind.as_str()), ("wa://auth/pair-error", "PairError"));
+        assert_eq!(out.payload, json!({ "error": "bad signature" }));
     }
 
     #[test]

@@ -23,6 +23,8 @@ export const session = $state({
   /** True once the backend run loop has shut down (all QR codes expired) while
    * still unpaired. The on-screen QR is stale and the app must be relaunched. */
   clientDead: false,
+  /** The last attempt to link this device failed; cleared on success or reset. */
+  pairError: false,
 
   // --- Frontend hydration progress (loading cached chats from IndexedDB) ----
   // The backend has no chat/message query API; on restart the UI is rebuilt
