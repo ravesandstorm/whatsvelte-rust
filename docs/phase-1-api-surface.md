@@ -54,15 +54,16 @@ the UI needs first; the rest are added as Phase 2 demands them.
 | `wa://auth/pair-code` | `PairingCode { code, timeout }` | `{ code, timeoutSecs }` | 1 |
 | `wa://auth/paired` | `PairSuccess` | `{ jid, pushName }` | 1 |
 | `wa://auth/logged-out` | `LoggedOut` | `{ reason }` | 1 |
+| `wa://auth/pair-error` | `PairError` | `{ error }` | 1 |
 | `wa://conn/state` | `Connected` / `Disconnected` | `{ state: "connected"\|"disconnected" }` | 1 |
-| `wa://message` | `Message(msg, info)` | normalized message DTO (see §E) | 1 |
+| `wa://message` | `Messages` / `UndecryptableMessage` | normalized message DTO (see §E) | 1 |
 | `wa://receipt` | `Receipt` | `{ chat, sender, ids, type, timestamp }` | 1 |
 | `wa://presence` | `Presence` / `ChatPresence` | `{ jid, state, lastSeen? }` | 2 |
 | `wa://chat/update` | `Pin/Mute/Archive/MarkRead/Delete…Update` | per-update DTO | 2 |
 | `wa://group/update` | `GroupUpdate` | group delta DTO | 2 |
 | `wa://history` | `HistorySync(LazyHistorySync)` | decoded conversation batch | 2 |
 | `wa://contact/update` | `ContactUpdated` / `PushNameUpdate` | `{ jid, … }` | 2 |
-| `wa://call` | `IncomingCall` | `{ from, callId, … }` | 3 |
+| `wa://call` | `IncomingCall` (live offers only) | `{ callId, from, fromName, video, group }` | 3 |
 | `wa://error/stream` | `StreamError` / `ConnectFailure` / `TemporaryBan` | `{ code, message }` | 2 |
 
 > A catch-all `wa://event` (raw `EventKind` + JSON) can be emitted during dev so
@@ -92,7 +93,7 @@ the UI needs first; the rest are added as Phase 2 demands them.
 | `reply_text` | `send_message` + quote context | `{ jid, text, quotedId, quotedFromMe } → SendResult` | 2 |
 | `edit_message` | `client.edit_message(jid, id, msg)` | `{ jid, messageId, newText } → { messageId }` | 2 |
 | `revoke_message` | `client.revoke_message(chat, id, RevokeType)` | `{ jid, messageId } → SendResult` | 2 |
-| `send_reaction` | `client.send_reaction(key, emoji)` | `{ jid, messageId, fromMe, emoji } → SendResult` | 2 |
+| `send_reaction` | `client.send_reaction(key, emoji)`; channels: `client.newsletter().send_reaction` | `{ jid, targetId, fromMe, emoji, participant?, serverId? } → SendResult` | 2 |
 | `send_media` | `client.upload(...)` + `send_message` | `{ jid, kind, bytes\|path, caption? } → SendResult` | 2 |
 | `mark_read` | `client.mark_chat_as_read(jid, from?)` | `{ jid, fromMessageId? } → ()` | 1 |
 | `set_chat_state` | `client.chatstate().send_composing/paused(jid)` | `{ jid, state } → ()` | 2 |
@@ -197,8 +198,8 @@ These normalize protobuf/`wa::*` types into JS-friendly shapes so the frontend
 never sees prost internals:
 
 - `MessageDTO { id, chatJid, senderJid, fromMe, timestamp, kind, text?, media?,
-  quoted?, reaction? }` — built from `(wa::Message, MessageInfo)`.
-- `SendResultDTO { messageId, to }`.
+  quoted?, serverId? }` — built from `(wa::Message, MessageInfo)`.
+- `SendResultDTO { messageId, to, media? }` (`media` only from `send_media`).
 - `ChatDTO`, `ContactDTO`, `GroupInfoDTO`, `UserInfoDTO` — added in Phase 2.
 - `ApiError { code, message }` — `enum` of `NotLoggedIn | NotConnected |
   InvalidJid | Library(String)`.

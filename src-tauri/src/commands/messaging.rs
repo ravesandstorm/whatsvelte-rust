@@ -2,12 +2,16 @@
 
 use std::sync::Arc;
 
+use serde::Deserialize;
 use tauri::State;
 use whatsapp_rust::wacore::proto_helpers::{build_quote_context, MessageExt};
 use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::wacore_binary::JidExt;
-use whatsapp_rust::{EditRequest, Jid, MessageId, MessageRef, RevokeType};
+use whatsapp_rust::{message_range, SyncActionMessageRange};
+use whatsapp_rust::{
+    EditRequest, Jid, MessageId, MessageRef, NewsletterMessage, NewsletterMessageRef, RevokeType,
+};
 
 use crate::dto::SendResultDto;
 use crate::error::{ApiError, ApiResult};
@@ -63,6 +67,14 @@ fn revoke_type(participant: Option<&str>) -> ApiResult<RevokeType> {
         },
         None => RevokeType::Sender,
     })
+}
+
+/// The server id of the post with this message id.
+fn post_server_id(posts: &[NewsletterMessage], message_id: &str) -> Option<u64> {
+    posts
+        .iter()
+        .find(|p| p.message_id.as_ref().is_some_and(|id| id.as_str() == message_id))
+        .map(|p| p.server_id)
 }
 
 /// Send a plain text message to a JID (user or group).
@@ -133,19 +145,48 @@ pub async fn edit_message(
 
 /// React to a message with an emoji (empty string removes our reaction). For a
 /// group message, pass the target's sender as `participant`. The returned
-/// `message_id` is the reaction's own, not the target's.
+/// `message_id` is the reaction's own, not the target's. Channel posts are
+/// addressed by `server_id`; without it the post is looked up among the latest.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn send_reaction(
     jid: String,
     target_id: String,
     from_me: bool,
     emoji: String,
     participant: Option<String>,
+    server_id: Option<u64>,
     session_id: Option<String>,
     mgr: Mgr<'_>,
 ) -> ApiResult<SendResultDto> {
     let (id, session) = mgr.session(session_id).await?;
     let chat = parse_jid(&jid)?;
+    if chat.is_newsletter() {
+        let newsletter = session.client.newsletter();
+        let server_id = match server_id {
+            Some(server_id) => server_id,
+            None => {
+                let posts = newsletter
+                    .get_messages(&chat, 100, None)
+                    .await
+                    .map_err(ApiError::library)?;
+                post_server_id(&posts, &target_id)
+                    .ok_or_else(|| ApiError::library("this post is too old to react to"))?
+            }
+        };
+        let target = NewsletterMessageRef::new(&chat, None, Some(server_id.into()))
+            .map_err(ApiError::library)?;
+        let sent = newsletter
+            .send_reaction(&target, &emoji)
+            .await
+            .map_err(ApiError::library)?;
+        return Ok(SendResultDto {
+            session_id: id,
+            message_id: sent.as_str().to_string(),
+            to: chat.to_string(),
+            media: None,
+        });
+    }
     let sender = participant.as_deref().map(parse_jid).transpose()?;
     let target = message_ref(&chat, &target_id, sender.as_ref(), from_me)?;
     let result = session
@@ -236,19 +277,44 @@ pub async fn mark_read_messages(
         .map_err(ApiError::library)
 }
 
-/// Mark a chat as read (clears the unread badge for the whole chat).
+/// How far a chat had been read, and the last message that covers (when known).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadUpToIn {
+    /// Unix epoch seconds.
+    time: i64,
+    message_id: Option<String>,
+    #[serde(default)]
+    from_me: bool,
+    participant: Option<String>,
+}
+
+fn read_range(chat: &Jid, up_to: ReadUpToIn) -> SyncActionMessageRange {
+    let sender = up_to.participant.as_deref().and_then(|p| parse_jid(p).ok());
+    // A message that can't be named (a channel post) still leaves the time.
+    let last = up_to
+        .message_id
+        .and_then(|id| message_ref(chat, &id, sender.as_ref(), up_to.from_me).ok());
+    message_range(up_to.time, None, last.map(|m| (m, up_to.time)))
+}
+
+/// Mark a chat as read (clears the unread badge for the whole chat). `up_to`
+/// limits it to messages up to then: needed when this is sent late, as messages
+/// the user hasn't seen may have arrived meanwhile.
 #[tauri::command]
 pub async fn mark_read(
     jid: String,
+    up_to: Option<ReadUpToIn>,
     session_id: Option<String>,
     mgr: Mgr<'_>,
 ) -> ApiResult<()> {
     let (_, session) = mgr.session(session_id).await?;
     let chat = parse_jid(&jid)?;
+    let range = up_to.map(|u| read_range(&chat, u));
     session
         .client
         .chat_actions()
-        .mark_chat_as_read(&chat, true, None)
+        .mark_chat_as_read(&chat, true, range)
         .await
         .map_err(ApiError::library)
 }
@@ -256,9 +322,30 @@ pub async fn mark_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use whatsapp_rust::NewsletterMessageType;
     use whatsapp_rust::wacore::proto_helpers::build_reaction_message;
+    use whatsapp_rust::wacore::types::message::EditAttribute;
 
     const DM: &str = "15550001111@s.whatsapp.net";
+
+    #[test]
+    fn a_late_chat_read_names_the_last_message_it_covers() {
+        let range = |chat: &str, up_to: serde_json::Value| {
+            read_range(&chat.parse().unwrap(), serde_json::from_value(up_to).unwrap())
+        };
+        let r = range(DM, serde_json::json!({ "time": 100, "messageId": "M", "fromMe": false, "participant": null }));
+        assert_eq!(r.last_message_timestamp, Some(100));
+        assert_eq!(r.messages.len(), 1);
+        assert_eq!(r.messages[0].timestamp, Some(100));
+        assert_eq!(r.messages[0].key.as_option().unwrap().id.as_deref(), Some("M"));
+        for (chat, up_to) in [
+            (DM, serde_json::json!({ "time": 100 })),
+            ("120363000000000001@newsletter", serde_json::json!({ "time": 100, "messageId": "M" })),
+        ] {
+            let r = range(chat, up_to);
+            assert_eq!((r.last_message_timestamp, r.messages.len()), (Some(100), 0));
+        }
+    }
     const LID_DM: &str = "100000000000001@lid";
     const GROUP: &str = "120363000000000001@g.us";
     const AUTHOR: &str = "15550002222@s.whatsapp.net";
@@ -359,6 +446,26 @@ mod tests {
         let own = message_ref(&group, "ID1", None, true).unwrap();
         assert_eq!(own.receipt_sender(), None);
         assert!(own.from_me());
+    }
+
+    fn post(message_id: Option<&str>, server_id: u64) -> NewsletterMessage {
+        NewsletterMessage::builder()
+            .maybe_message_id(message_id.map(|id| MessageId::new(id).unwrap()))
+            .server_id(server_id)
+            .timestamp(1)
+            .message_type(NewsletterMessageType::Text)
+            .edit(EditAttribute::Empty)
+            .is_sender(false)
+            .is_wamo_sub(false)
+            .build()
+    }
+
+    #[test]
+    fn a_post_is_found_by_its_message_id() {
+        let posts = [post(None, 1), post(Some("A"), 2), post(Some("B"), 3)];
+        assert_eq!(post_server_id(&posts, "B"), Some(3));
+        assert_eq!(post_server_id(&posts, "C"), None);
+        assert_eq!(post_server_id(&[], "A"), None);
     }
 
     #[test]
