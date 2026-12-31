@@ -111,6 +111,7 @@ export async function installMock(): Promise<void> {
   }
   await wipeIndexedDb();
 
+  let actions = 0;
   mockIPC(
     (cmd, args) => {
       const a = (args ?? {}) as Record<string, any>;
@@ -126,6 +127,10 @@ export async function installMock(): Promise<void> {
         case "send_text":
         case "send_reply":
           return { sessionId: "default", messageId: `MOCKSENT${Date.now().toString(36)}`, to: a.jid };
+        case "edit_message":
+        case "revoke_message":
+        case "send_reaction":
+          return { sessionId: "default", messageId: `MOCKACT${++actions}`, to: a.jid };
         case "get_contact":
           return { jid: a.jid, name: null, verifiedName: null, lid: null, pictureUrl: null };
         case "resolve_jid":
@@ -133,7 +138,7 @@ export async function installMock(): Promise<void> {
         case "get_profile_picture_url":
           return null;
         default:
-          return null; // mark_read, mute/pin/archive, reactions, etc.: no-ops
+          return null; // mark_read, mute/pin/archive, etc.: no-ops
       }
     },
     { shouldMockEvents: true },

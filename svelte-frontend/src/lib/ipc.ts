@@ -41,12 +41,14 @@ export const api = {
     quotedSender: string,
     quotedText: string | null,
   ) => invoke<SendResultDto>("send_reply", { jid, text, quotedId, quotedSender, quotedText }),
+  // Edits, deletes-for-everyone and reactions resolve to the id of the action
+  // itself (not of the target message): a later wa://message/refused names it.
   editMessage: (jid: string, originalId: string, newText: string) =>
     invoke<SendResultDto>("edit_message", { jid, originalId, newText }),
   /** Delete for everyone (revoke). `participant` is null for your own message,
    * else the original sender's JID when revoking as a group admin. */
   revokeMessage: (jid: string, messageId: string, participant: string | null) =>
-    invoke<void>("revoke_message", { jid, messageId, participant }),
+    invoke<SendResultDto>("revoke_message", { jid, messageId, participant }),
   /** Delete locally only ("delete for me"). */
   deleteForMe: (
     jid: string,
@@ -61,7 +63,7 @@ export const api = {
     fromMe: boolean,
     emoji: string,
     participant: string | null,
-  ) => invoke<void>("send_reaction", { jid, targetId, fromMe, emoji, participant }),
+  ) => invoke<SendResultDto>("send_reaction", { jid, targetId, fromMe, emoji, participant }),
   // Both "read" signals are gated here, the last stop before the wire, so no
   // caller can leak a read while the user has read receipts turned off:
   // `markRead` syncs "chat read" to the server (and from there to the phone),
