@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from "../../lib/ipc";
   import { mediaSrc } from "../../lib/media";
+  import { showToast } from "../../lib/stores/toast.svelte";
   import { stepLightbox, ui } from "../../lib/stores/ui.svelte";
 
   // The viewer is driven entirely by ui.lightboxMedia; rendering is gated on it
@@ -185,6 +186,7 @@
       saved = true;
     } catch (e) {
       console.error("save to downloads failed", e);
+      showToast("Couldn't save the file");
     } finally {
       saving = false;
     }
