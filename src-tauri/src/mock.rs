@@ -122,6 +122,7 @@ fn make_message(rng: &mut Rng, jid: &str, timestamp: i64, from_me: bool, text: O
         media: None,
         quoted: None,
         album_parent_id: None,
+        server_id: None,
     }
 }
 
@@ -486,7 +487,12 @@ fn auth_status(app: AppHandle) -> ApiResult<StatusDto> {
 
 /// A send under a fresh id.
 fn sent(jid: String) -> SendResultDto {
-    SendResultDto { session_id: SESSION.into(), message_id: next_id("MOCKSENT"), to: jid }
+    SendResultDto {
+        session_id: SESSION.into(),
+        message_id: next_id("MOCKSENT"),
+        to: jid,
+        media: None,
+    }
 }
 
 /// Sends succeed, then the receipts arrive as they would from the server.

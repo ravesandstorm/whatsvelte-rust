@@ -2,7 +2,11 @@
 
 use whatsapp_rust::prelude::MessageInfo;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
-use whatsapp_rust::wacore::types::message::EditAttribute;
+use whatsapp_rust::wacore::types::events::{DecryptFailMode, UnavailableType, UndecryptableMessage};
+use whatsapp_rust::wacore::types::message::{
+    EditAttribute, MessageCategory, PollType, StanzaMessageType,
+};
+use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use super::content::{
@@ -31,6 +35,40 @@ pub(super) fn outgoing(msg: &wa::Message, info: &MessageInfo) -> Option<Outgoing
     // messages in the self chat. The library has already acted on them; there is
     // nothing to show.
     is_renderable(&dto).then(|| Outgoing::new("wa://message", "Message", dto))
+}
+
+/// A placeholder for a message that could not be read. If it is recovered later
+/// it arrives as an ordinary message under the same id.
+pub(super) fn undecryptable(event: &UndecryptableMessage) -> Option<Outgoing> {
+    let info = &*event.info;
+    if event.decrypt_fail_mode == DecryptFailMode::Hide || !would_be_a_bubble(info) {
+        return None;
+    }
+    let kind = if event.unavailable_type == UnavailableType::ViewOnce {
+        "view_once"
+    } else {
+        "undecryptable"
+    };
+    Some(Outgoing::new("wa://message", "Message", envelope_dto(info, kind.to_string())))
+}
+
+/// Judged from the envelope alone, as there is no content to look at.
+fn would_be_a_bubble(info: &MessageInfo) -> bool {
+    let chat = &info.source.chat;
+    // Edits, revokes and pins change another message.
+    let add_on = info.edit != EditAttribute::Empty
+        || match info.r#type {
+            Some(StanzaMessageType::Reaction) => true,
+            Some(StanzaMessageType::Poll) => {
+                info.meta_info.as_ref().and_then(|m| m.poll_type) == Some(PollType::Vote)
+            }
+            _ => false,
+        };
+    !add_on
+        // Traffic between our own devices.
+        && info.category != MessageCategory::Peer
+        && !chat.is_status_broadcast()
+        && !chat.is_newsletter()
 }
 
 /// Detect a control message (revoke / edit / reaction) that patches an existing
@@ -71,7 +109,8 @@ fn message_update_dto(msg: &wa::Message, info: &MessageInfo) -> Option<MessageUp
     None
 }
 
-fn message_dto_live(msg: &wa::Message, info: &MessageInfo) -> MessageDto {
+/// Everything the envelope says about a message, with no content yet.
+fn envelope_dto(info: &MessageInfo, kind: String) -> MessageDto {
     let push_name = (!info.push_name.is_empty()).then(|| info.push_name.to_string());
     MessageDto {
         id: info.id.to_string(),
@@ -80,12 +119,24 @@ fn message_dto_live(msg: &wa::Message, info: &MessageInfo) -> MessageDto {
         from_me: info.source.is_from_me,
         timestamp: info.timestamp.as_secs(),
         push_name,
+        text: None,
+        kind,
+        thumbnail: None,
+        media: None,
+        quoted: None,
+        album_parent_id: None,
+        server_id: info.newsletter_server_id,
+    }
+}
+
+fn message_dto_live(msg: &wa::Message, info: &MessageInfo) -> MessageDto {
+    MessageDto {
         text: text_of(msg),
-        kind: classify(msg),
         thumbnail: thumbnail_b64(msg),
         media: media_dto(msg),
         quoted: quoted_dto(msg),
         album_parent_id: album_parent_of(msg),
+        ..envelope_dto(info, classify(msg))
     }
 }
 
@@ -93,6 +144,7 @@ fn message_dto_live(msg: &wa::Message, info: &MessageInfo) -> MessageDto {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    use whatsapp_rust::wacore::types::message::MsgMetaInfo;
     use whatsapp_rust::waproto::protobuf::MessageField;
     use whatsapp_rust::Timestamp;
 
@@ -206,6 +258,7 @@ mod tests {
                 "media": null,
                 "quoted": null,
                 "albumParentId": null,
+                "serverId": null,
             })
         );
     }
@@ -216,6 +269,132 @@ mod tests {
         i.push_name = "Ann".into();
         let out = outgoing(&text("hi"), &i).unwrap();
         assert_eq!(out.payload["pushName"], "Ann");
+    }
+
+    #[test]
+    fn a_channel_post_carries_its_server_id() {
+        let mut i = info();
+        i.source.chat = "120363000000000001@newsletter".parse().unwrap();
+        i.newsletter_server_id = Some(777);
+        let out = outgoing(&text("post"), &i).unwrap();
+        assert_eq!(out.payload["serverId"], 777);
+    }
+
+    fn failed(
+        info: MessageInfo,
+        unavailable_type: UnavailableType,
+        mode: DecryptFailMode,
+    ) -> Option<Outgoing> {
+        undecryptable(
+            &UndecryptableMessage::builder()
+                .info(std::sync::Arc::new(info))
+                .is_unavailable(unavailable_type != UnavailableType::Unknown)
+                .unavailable_type(unavailable_type)
+                .decrypt_fail_mode(mode)
+                .build(),
+        )
+    }
+
+    fn shown(info: MessageInfo) -> bool {
+        failed(info, UnavailableType::Unknown, DecryptFailMode::Show).is_some()
+    }
+
+    #[test]
+    fn an_undecryptable_message_is_a_placeholder_under_its_own_id() {
+        let mut i = info();
+        i.push_name = "Ann".into();
+        i.source.is_from_me = true;
+        let out = failed(i, UnavailableType::Unknown, DecryptFailMode::Show).unwrap();
+        assert_eq!((out.topic, out.kind.as_str()), ("wa://message", "Message"));
+        assert_eq!(
+            out.payload,
+            json!({
+                "id": "MSG1",
+                "chatJid": CHAT,
+                "senderJid": "100000012345678:3@lid",
+                "fromMe": true,
+                "timestamp": 1_700_000_000,
+                "pushName": "Ann",
+                "text": null,
+                "kind": "undecryptable",
+                "thumbnail": null,
+                "media": null,
+                "quoted": null,
+                "albumParentId": null,
+                "serverId": null,
+            })
+        );
+    }
+
+    #[test]
+    fn a_withheld_view_once_is_named_as_such() {
+        for (unavailable_type, kind) in [
+            (UnavailableType::ViewOnce, "view_once"),
+            (UnavailableType::Hosted, "undecryptable"),
+            (UnavailableType::Bot, "undecryptable"),
+        ] {
+            let out = failed(info(), unavailable_type, DecryptFailMode::Show).unwrap();
+            assert_eq!(out.payload["kind"], kind);
+        }
+    }
+
+    #[test]
+    fn a_hidden_failure_emits_nothing() {
+        assert!(failed(info(), UnavailableType::Unknown, DecryptFailMode::Hide).is_none());
+        assert!(failed(info(), UnavailableType::ViewOnce, DecryptFailMode::Hide).is_none());
+    }
+
+    #[test]
+    fn an_undecryptable_edit_or_revoke_emits_nothing() {
+        for edit in [
+            EditAttribute::MessageEdit,
+            EditAttribute::PinInChat,
+            EditAttribute::AdminEdit,
+            EditAttribute::SenderRevoke,
+            EditAttribute::AdminRevoke,
+        ] {
+            let mut i = info();
+            i.edit = edit.clone();
+            assert!(!shown(i), "{edit:?}");
+        }
+    }
+
+    #[test]
+    fn an_undecryptable_reaction_or_vote_emits_nothing() {
+        let typed = |stanza: StanzaMessageType, poll_type: Option<PollType>| {
+            let mut i = info();
+            i.r#type = Some(stanza);
+            let mut meta = MsgMetaInfo::default();
+            meta.poll_type = poll_type;
+            i.meta_info = Some(Box::new(meta));
+            i
+        };
+        assert!(!shown(typed(StanzaMessageType::Reaction, None)));
+        assert!(!shown(typed(StanzaMessageType::Poll, Some(PollType::Vote))));
+        for (stanza, poll_type) in [
+            (StanzaMessageType::Poll, Some(PollType::Creation)),
+            (StanzaMessageType::Poll, None),
+            (StanzaMessageType::Text, None),
+            (StanzaMessageType::Media, None),
+        ] {
+            assert!(shown(typed(stanza, poll_type)));
+        }
+    }
+
+    #[test]
+    fn an_undecryptable_peer_message_emits_nothing() {
+        let mut i = info();
+        i.category = MessageCategory::Peer;
+        assert!(!shown(i));
+    }
+
+    #[test]
+    fn undecryptable_statuses_and_channel_posts_emit_nothing() {
+        for chat in ["status@broadcast", "120363000000000001@newsletter"] {
+            let mut i = info();
+            i.source.chat = chat.parse().unwrap();
+            assert!(!shown(i), "{chat}");
+        }
     }
 
     #[test]

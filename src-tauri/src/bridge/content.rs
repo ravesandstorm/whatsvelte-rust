@@ -299,7 +299,7 @@ fn structured_text(b: &wa::Message) -> Option<String> {
 /// Build a downloadable media descriptor + display info from a message's media
 /// payload. Returns `None` for non-media or media missing the keys needed to
 /// decrypt (in which case the inline thumbnail still renders).
-pub(super) fn media_dto(msg: &wa::Message) -> Option<MediaDto> {
+pub(crate) fn media_dto(msg: &wa::Message) -> Option<MediaDto> {
     let b = unwrap_wrappers(msg);
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
 

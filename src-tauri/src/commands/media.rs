@@ -19,6 +19,7 @@ use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Jid, JpegThumbnail, UploadOptions};
 
+use crate::bridge::media_dto;
 use crate::dto::SendResultDto;
 use crate::error::{ApiError, ApiResult};
 use crate::session::{Session, SessionManager};
@@ -483,7 +484,11 @@ pub async fn send_media(
         .await
         .map_err(ApiError::library)?;
 
-    Ok(SendResultDto::new(id, result))
+    let media = media_dto(&result.message);
+    Ok(SendResultDto {
+        media,
+        ..SendResultDto::new(id, result)
+    })
 }
 
 #[cfg(test)]
@@ -648,6 +653,42 @@ mod tests {
         assert_eq!(o.caption.as_deref(), Some("cap"));
         assert_eq!(o.mimetype.as_deref(), Some("x/y"));
         assert_eq!(o.jpeg_thumbnail.unwrap().as_slice(), [1]);
+    }
+
+    // Built by hand with the fields the library's builders copy from an upload.
+    #[test]
+    fn a_sent_media_message_yields_a_complete_descriptor() {
+        use whatsapp_rust::waproto::protobuf::MessageField;
+
+        macro_rules! sent {
+            ($field:ident, $proto:ident) => {{
+                let mut media = wa::message::$proto::default();
+                media.direct_path = Some("/v/t62/x".into());
+                media.media_key = Some(vec![1; 32]);
+                media.file_sha256 = Some(vec![2; 32]);
+                media.file_enc_sha256 = Some(vec![3; 32]);
+                media.file_length = Some(9);
+                let mut msg = wa::Message::default();
+                msg.$field = MessageField::some(media);
+                msg
+            }};
+        }
+
+        for (kind, msg) in [
+            ("image", sent!(image_message, ImageMessage)),
+            ("video", sent!(video_message, VideoMessage)),
+            ("audio", sent!(audio_message, AudioMessage)),
+            ("document", sent!(document_message, DocumentMessage)),
+        ] {
+            let media = media_dto(&msg).expect(kind);
+            let d = media.descriptor;
+            assert_eq!((media.kind.as_str(), d.media_type.as_str()), (kind, kind));
+            assert_eq!(d.direct_path, "/v/t62/x");
+            assert_eq!(d.media_key, b64(&[1; 32]));
+            assert_eq!(d.file_sha256, b64(&[2; 32]));
+            assert_eq!(d.file_enc_sha256, b64(&[3; 32]));
+            assert_eq!(d.file_length, 9);
+        }
     }
 
     #[test]

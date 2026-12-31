@@ -51,6 +51,9 @@ pub struct SendResultDto {
     /// the action's own id, not the target's: a `wa://message/refused` names it.
     pub message_id: String,
     pub to: String,
+    /// What `send_media` uploaded, so the sender's own bubble can download it.
+    /// None for every other send.
+    pub media: Option<MediaDto>,
 }
 
 impl SendResultDto {
@@ -59,6 +62,7 @@ impl SendResultDto {
             session_id,
             message_id: result.message_id.to_string(),
             to: result.to.to_string(),
+            media: None,
         }
     }
 }
@@ -130,6 +134,8 @@ pub struct MessageDto {
     /// For an item of a media album: the id of the album's parent message.
     /// Items sharing it render as one grid.
     pub album_parent_id: Option<String>,
+    /// A channel post's server id, which reacting to it needs.
+    pub server_id: Option<u64>,
 }
 
 /// One chat row for the sidebar.

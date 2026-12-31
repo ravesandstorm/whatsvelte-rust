@@ -136,6 +136,7 @@ fn message_dto_history(chat_jid: &str, wmi: &wa::WebMessageInfo) -> MessageDto {
         media,
         quoted,
         album_parent_id,
+        server_id: wmi.newsletter_server_id,
     }
 }
 
@@ -263,7 +264,7 @@ mod tests {
             keys(&dm["messages"][0]),
             [
                 "albumParentId", "chatJid", "fromMe", "id", "kind", "media", "pushName",
-                "quoted", "senderJid", "text", "thumbnail", "timestamp",
+                "quoted", "senderJid", "serverId", "text", "thumbnail", "timestamp",
             ]
         );
         assert_eq!(dm["messages"][0]["id"], "in");
@@ -286,6 +287,14 @@ mod tests {
             assert_eq!(chunk["chats"][0]["lastMessage"], Value::Null);
             assert_eq!(chunk["messages"], json!([]));
         }
+    }
+
+    #[test]
+    fn a_channel_post_keeps_its_server_id() {
+        let mut wmi = info("p", false, 1, Some("post"));
+        wmi.newsletter_server_id = Some(777);
+        let chat = "120363000000000001@newsletter";
+        assert_eq!(message_dto_history(chat, &wmi).server_id, Some(777));
     }
 
     #[test]

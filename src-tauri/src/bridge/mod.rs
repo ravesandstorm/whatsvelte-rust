@@ -30,11 +30,15 @@ use crate::dto::GroupNameDto;
 
 mod chat_state;
 mod acks;
+mod calls;
 mod connection;
 mod content;
 mod history;
 mod jid;
 mod messages;
+
+// `send_media` describes what it just sent the same way inbound media is read.
+pub(crate) use content::media_dto;
 
 /// Catch-all topic: debug builds mirror every event here; in release only kinds
 /// without a dedicated topic would land here, and those aren't subscribed to.
@@ -55,6 +59,7 @@ const FORWARDED: &[EventKind] = &[
     EventKind::Connected,
     EventKind::Disconnected,
     EventKind::Messages,
+    EventKind::UndecryptableMessage,
     EventKind::Receipt,
     EventKind::HistorySync,
     EventKind::MuteUpdate,
@@ -170,6 +175,8 @@ fn convert(event: &Event) -> Vec<Outgoing> {
             .iter()
             .filter_map(|m| messages::outgoing(&m.message, &m.info))
             .collect(),
+        Event::UndecryptableMessage(u) => messages::undecryptable(u).into_iter().collect(),
+        Event::IncomingCall(call) => calls::outgoing(call).into_iter().collect(),
         Event::Receipt(_)
         | Event::MuteUpdate(_)
         | Event::PinUpdate(_)
@@ -203,7 +210,6 @@ fn topic_for(kind: EventKind) -> &'static str {
         EventKind::Presence | EventKind::ChatPresence => "wa://presence",
         EventKind::GroupUpdate => "wa://group/update",
         EventKind::ContactUpdated => "wa://contact/update",
-        EventKind::IncomingCall => "wa://call",
         _ => GLOBAL_TOPIC,
     }
 }
@@ -215,6 +221,11 @@ mod tests {
     #[test]
     fn chat_read_is_forwarded_in_release_builds() {
         assert!(FORWARDED.contains(&EventKind::MarkChatAsReadUpdate));
+    }
+
+    #[test]
+    fn undecryptable_messages_are_forwarded_in_release_builds() {
+        assert!(FORWARDED.contains(&EventKind::UndecryptableMessage));
     }
 
     #[test]
