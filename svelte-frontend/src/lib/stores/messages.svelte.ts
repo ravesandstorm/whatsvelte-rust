@@ -62,6 +62,13 @@ export function protoParticipant(m: UiMessage): string | null {
 import { chats, chatUi } from "./chats.svelte";
 import { forgetUnread } from "./read.svelte";
 import { showToast } from "./toast.svelte";
+import {
+  clearActions,
+  editedElsewhere,
+  reactedElsewhere,
+  refuseAction,
+  revokedElsewhere,
+} from "./refusals";
 
 /** Messages kept in memory for chats that aren't open. */
 export const RESIDENT_TAIL = 20;
@@ -298,9 +305,15 @@ export function refuseMessage(id: string) {
     showToast(REFUSED);
     return;
   }
-  // Refused before the send call returned; or an edit, reaction or delete,
-  // which has an id of its own that no bubble will ever claim.
+  // An edit, reaction or delete has an id of its own.
+  if (refuseAction(id)) return;
+  // Refused before the send call returned.
   rememberEarlyReceipt(id, "failed");
+}
+
+/** Whether `id` was refused before we knew it was ours; forgets it. */
+export function takeEarlyRefusal(id: string): boolean {
+  return earlyReceipts.get(id) === "failed" && earlyReceipts.delete(id);
 }
 
 /** Mark an optimistic bubble as not sent (the send call failed). It stays in
@@ -313,8 +326,9 @@ export function failOptimistic(jid: string, tempId: string) {
   messagesByChat.set(jid, [...arr]);
 }
 
-/** Put back a message as it was before an optimistic change that the server
- * then rejected (edit, reaction, revoke, delete-for-me). */
+/** Put back a message as it was before an optimistic delete-for-me that
+ * failed. (Edits, reactions and revokes are undone field by field, see
+ * refusals.ts.) */
 export function restoreMessage(original: UiMessage) {
   const arr = messagesByChat.get(original.chatJid);
   if (arr && arr.some((m) => m.id === original.id)) {
@@ -414,6 +428,7 @@ export function trimChat(jid: string, keep: number) {
 /** Forget everything in memory (logout / reset). */
 export function clearMessages() {
   earlyReceipts.clear();
+  clearActions();
   messagesByChat.clear();
   exhausted.clear();
   loadingOlder.clear();
@@ -448,6 +463,11 @@ export function isAuthor(m: UiMessage, fromMe: boolean, addresses: string[]): bo
   return [m.senderJid, protoSenderJid(m)].some((j) => addresses.includes(normalizeJid(j)));
 }
 
+/** `m` as a delete-for-everyone leaves it. */
+export function revoked(m: UiMessage): UiMessage {
+  return { ...m, deleted: true, text: null, thumbnail: null, reactions: undefined };
+}
+
 /** Mark a message deleted-for-everyone, inserting a tombstone if unseen.
  * `allow` can refuse it once the target is known; pass it for anything that
  * didn't originate in this app. */
@@ -457,13 +477,10 @@ export function applyRevoke(
   fallback?: { senderJid: string; fromMe: boolean; timestamp: number },
   allow: (m: UiMessage) => boolean = () => true,
 ) {
-  const revoke = (m: UiMessage): UiMessage => ({
-    ...m,
-    deleted: true,
-    text: null,
-    thumbnail: null,
-    reactions: undefined,
-  });
+  const revoke = (m: UiMessage): UiMessage => {
+    revokedElsewhere(jid, targetId);
+    return revoked(m);
+  };
   const arr = messagesByChat.get(jid);
   const idx = arr ? arr.findIndex((m) => m.id === targetId) : -1;
   if (arr && idx >= 0) {
@@ -513,7 +530,7 @@ export function removeMessage(jid: string, targetId: string) {
 
 /** Apply `fn` to message `targetId` — in memory when resident, otherwise to the
  * persisted record. `fn` returning null means "no change". */
-function updateMessage(jid: string, targetId: string, fn: (m: UiMessage) => UiMessage | null) {
+export function updateMessage(jid: string, targetId: string, fn: (m: UiMessage) => UiMessage | null) {
   const arr = messagesByChat.get(jid);
   const idx = arr ? arr.findIndex((m) => m.id === targetId) : -1;
   if (arr && idx >= 0) {
@@ -524,10 +541,15 @@ function updateMessage(jid: string, targetId: string, fn: (m: UiMessage) => UiMe
     messagesByChat.set(jid, [...arr]);
     return;
   }
-  void patchPersistedMessage(jid, targetId, fn);
+  void patchPersistedMessage(jid, targetId, fn).then((saved) => {
+    // Paged in from an older read meanwhile.
+    if (saved && messagesFor(jid).some((m) => m.id === targetId)) updateMessage(jid, targetId, fn);
+  });
 }
 
-/** Replace a message's text with its edited content. `allow`: see `applyRevoke`. */
+/** Replace a message's text with its edited content. `allow`: see `applyRevoke`.
+ * This and `applyReaction` are for changes made elsewhere; our own go through
+ * `sendAction`. */
 export function applyEdit(
   jid: string,
   targetId: string,
@@ -535,7 +557,11 @@ export function applyEdit(
   editedAt: number,
   allow: (m: UiMessage) => boolean = () => true,
 ) {
-  updateMessage(jid, targetId, (m) => (allow(m) ? { ...m, text, editedAt } : null));
+  updateMessage(jid, targetId, (m) => {
+    if (!allow(m)) return null;
+    editedElsewhere(jid, targetId, text, editedAt);
+    return { ...m, text, editedAt };
+  });
 }
 
 /** Add/remove a reaction (empty emoji removes the reactor's reaction). */
@@ -546,6 +572,7 @@ export function applyReaction(
   emoji: string,
 ) {
   updateMessage(jid, targetId, (m) => {
+    reactedElsewhere(jid, targetId, reactor, emoji);
     const reactions = { ...(m.reactions ?? {}) };
     if (emoji) reactions[reactor] = emoji;
     else delete reactions[reactor];

@@ -4,15 +4,13 @@
     messagesFor,
     protoChatJid,
     protoParticipant,
-    restoreMessage,
     type UiMessage,
   } from "../../lib/stores/messages.svelte";
-  import { showToast } from "../../lib/stores/toast.svelte";
+  import { sendAction } from "../../lib/stores/refusals";
   import { formatTime } from "../../lib/util/time";
   import { formatPhone, isGroup, normalizeJid } from "../../lib/util/jid";
   import { contactFor, ensureContact } from "../../lib/stores/contacts.svelte";
   import { canonicalJid } from "../../lib/stores/lid";
-  import { applyReaction } from "../../lib/stores/messages.svelte";
   import { startEdit, startReply } from "../../lib/stores/compose.svelte";
   import { scrollToMessage } from "../../lib/stores/scroll.svelte";
   import { session } from "../../lib/stores/session.svelte";
@@ -75,20 +73,19 @@
     const current = me ? message.reactions?.[me] : undefined;
     const next = current === emoji ? "" : emoji;
     const before = message;
-    applyReaction(message.chatJid, message.id, me, next); // optimistic
-    try {
-      await api.sendReaction(
-        protoChatJid(before),
-        before.id,
-        before.fromMe,
-        next,
-        protoParticipant(before),
-      );
-    } catch (e) {
-      console.error("react failed", e);
-      restoreMessage(before);
-      showToast("Couldn't send reaction");
-    }
+    await sendAction(
+      before,
+      { kind: "reaction", reactor: me, emoji: next },
+      () =>
+        api.sendReaction(
+          protoChatJid(before),
+          before.id,
+          before.fromMe,
+          next,
+          protoParticipant(before),
+        ),
+      "Couldn't send reaction",
+    );
   }
 
   // Group participants may be addressed by a `@lid`; resolve to the canonical

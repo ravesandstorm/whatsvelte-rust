@@ -3,13 +3,12 @@
   import { api } from "../../lib/ipc";
   import {
     addOptimistic,
-    applyEdit,
     confirmOptimistic,
     failOptimistic,
     protoChatJid,
     protoSenderJid,
-    restoreMessage,
   } from "../../lib/stores/messages.svelte";
+  import { sendAction } from "../../lib/stores/refusals";
   import { showToast } from "../../lib/stores/toast.svelte";
   import { touchChat, getDraft, setDraft } from "../../lib/stores/chats.svelte";
   import { settings } from "../../lib/stores/settings.svelte";
@@ -175,14 +174,12 @@
       text = draft ?? "";
       draft = null;
       cancelEdit();
-      applyEdit(edit.chatJid, edit.id, body, now); // optimistic
-      try {
-        await api.editMessage(protoChatJid(edit), edit.id, body);
-      } catch (e) {
-        console.error("edit failed", e);
-        restoreMessage(edit);
-        showToast("Couldn't edit the message");
-      }
+      await sendAction(
+        edit,
+        { kind: "edit", text: body, editedAt: now },
+        () => api.editMessage(protoChatJid(edit), edit.id, body),
+        "Couldn't edit the message",
+      );
       return;
     }
 

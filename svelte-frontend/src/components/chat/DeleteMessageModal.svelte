@@ -1,6 +1,5 @@
 <script lang="ts">
   import {
-    applyRevoke,
     isPending,
     protoChatJid,
     protoParticipant,
@@ -8,6 +7,7 @@
     restoreMessage,
     type UiMessage,
   } from "../../lib/stores/messages.svelte";
+  import { sendAction } from "../../lib/stores/refusals";
   import { showToast } from "../../lib/stores/toast.svelte";
   import { api } from "../../lib/ipc";
 
@@ -41,14 +41,12 @@
   async function deleteForEveryone() {
     onclose();
     const before = message;
-    applyRevoke(before.chatJid, before.id); // optimistic tombstone
-    try {
-      await api.revokeMessage(protoChatJid(before), before.id, null);
-    } catch (e) {
-      console.error("revoke failed", e);
-      restoreMessage(before);
-      showToast("Couldn't delete the message for everyone");
-    }
+    await sendAction(
+      before,
+      { kind: "revoke" },
+      () => api.revokeMessage(protoChatJid(before), before.id, null),
+      "Couldn't delete the message for everyone",
+    );
   }
 </script>
 
