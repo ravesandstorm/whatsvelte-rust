@@ -3,6 +3,7 @@
 //! wacore internals.
 
 use serde::Serialize;
+use whatsapp_rust::SendResult;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,12 +42,25 @@ pub struct PairCodeDto {
     pub code: String,
 }
 
+/// What a send put on the wire.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendResultDto {
     pub session_id: String,
+    /// The id of the stanza just sent. For an edit, reaction or revoke that is
+    /// the action's own id, not the target's: a `wa://message/refused` names it.
     pub message_id: String,
     pub to: String,
+}
+
+impl SendResultDto {
+    pub fn new(session_id: String, result: SendResult) -> Self {
+        Self {
+            session_id,
+            message_id: result.message_id.to_string(),
+            to: result.to.to_string(),
+        }
+    }
 }
 
 /// Everything needed to fetch + decrypt one media payload. All hashes/keys are

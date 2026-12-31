@@ -484,10 +484,15 @@ fn auth_status(app: AppHandle) -> ApiResult<StatusDto> {
     })
 }
 
+/// A send under a fresh id.
+fn sent(jid: String) -> SendResultDto {
+    SendResultDto { session_id: SESSION.into(), message_id: next_id("MOCKSENT"), to: jid }
+}
+
 /// Sends succeed, then the receipts arrive as they would from the server.
 fn accept_send(jid: String, app: AppHandle) -> ApiResult<SendResultDto> {
-    let message_id = next_id("MOCKSENT");
-    let (chat, id) = (jid.clone(), message_id.clone());
+    let result = sent(jid);
+    let (chat, id) = (result.to.clone(), result.message_id.clone());
     tauri::async_runtime::spawn(async move {
         for (delay_ms, status) in [(300, "delivered"), (1200, "read")] {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -501,7 +506,7 @@ fn accept_send(jid: String, app: AppHandle) -> ApiResult<SendResultDto> {
             emit(&app, "wa://receipt", "Receipt", receipt);
         }
     });
-    Ok(SendResultDto { session_id: SESSION.into(), message_id, to: jid })
+    Ok(result)
 }
 
 #[tauri::command]
@@ -515,8 +520,18 @@ fn send_reply(jid: String, app: AppHandle) -> ApiResult<SendResultDto> {
 }
 
 #[tauri::command]
-fn edit_message(jid: String, app: AppHandle) -> ApiResult<SendResultDto> {
-    accept_send(jid, app)
+fn edit_message(jid: String) -> ApiResult<SendResultDto> {
+    Ok(sent(jid))
+}
+
+#[tauri::command]
+fn send_reaction(jid: String) -> ApiResult<SendResultDto> {
+    Ok(sent(jid))
+}
+
+#[tauri::command]
+fn revoke_message(jid: String) -> ApiResult<SendResultDto> {
+    Ok(sent(jid))
 }
 
 #[tauri::command]
@@ -576,9 +591,7 @@ no_ops!(
     disconnect,
     auth_logout,
     reset_session,
-    revoke_message,
     delete_for_me,
-    send_reaction,
     mark_read,
     mark_read_messages,
     set_chat_muted,

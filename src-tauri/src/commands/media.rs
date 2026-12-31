@@ -483,11 +483,7 @@ pub async fn send_media(
         .await
         .map_err(ApiError::library)?;
 
-    Ok(SendResultDto {
-        session_id: id,
-        message_id: result.message_id.into_string(),
-        to: result.to.to_string(),
-    })
+    Ok(SendResultDto::new(id, result))
 }
 
 #[cfg(test)]

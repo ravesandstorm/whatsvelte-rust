@@ -80,11 +80,7 @@ pub async fn send_text(
         .send_text(to, text)
         .await
         .map_err(ApiError::library)?;
-    Ok(SendResultDto {
-        session_id: id,
-        message_id: result.message_id.to_string(),
-        to: result.to.to_string(),
-    })
+    Ok(SendResultDto::new(id, result))
 }
 
 /// Send a text reply that quotes an existing message. The quoted preview is a
@@ -110,15 +106,11 @@ pub async fn send_reply(
         .send_message(to, msg)
         .await
         .map_err(ApiError::library)?;
-    Ok(SendResultDto {
-        session_id: id,
-        message_id: result.message_id.to_string(),
-        to: result.to.to_string(),
-    })
+    Ok(SendResultDto::new(id, result))
 }
 
-/// Edit one of our own text messages in place. The returned `message_id` is the
-/// edited message's, not that of the edit stanza. Community announcement groups
+/// Edit one of our own text messages in place. The returned `message_id` is that
+/// of the edit itself, not of the edited message. Community announcement groups
 /// are rejected: their edits need the original message secret.
 #[tauri::command]
 pub async fn edit_message(
@@ -131,20 +123,17 @@ pub async fn edit_message(
     let (id, session) = mgr.session(session_id).await?;
     let to = parse_jid(&jid)?;
     let target = message_ref(&to, &original_id, None, true)?;
-    session
+    let result = session
         .client
         .edit_message(EditRequest::new(target, edit_content(new_text)))
         .await
         .map_err(ApiError::library)?;
-    Ok(SendResultDto {
-        session_id: id,
-        message_id: original_id,
-        to: to.to_string(),
-    })
+    Ok(SendResultDto::new(id, result))
 }
 
 /// React to a message with an emoji (empty string removes our reaction). For a
-/// group message, pass the target's sender as `participant`.
+/// group message, pass the target's sender as `participant`. The returned
+/// `message_id` is the reaction's own, not the target's.
 #[tauri::command]
 pub async fn send_reaction(
     jid: String,
@@ -154,22 +143,23 @@ pub async fn send_reaction(
     participant: Option<String>,
     session_id: Option<String>,
     mgr: Mgr<'_>,
-) -> ApiResult<()> {
-    let (_, session) = mgr.session(session_id).await?;
+) -> ApiResult<SendResultDto> {
+    let (id, session) = mgr.session(session_id).await?;
     let chat = parse_jid(&jid)?;
     let sender = participant.as_deref().map(parse_jid).transpose()?;
     let target = message_ref(&chat, &target_id, sender.as_ref(), from_me)?;
-    session
+    let result = session
         .client
         .send_reaction(&target, &emoji)
         .await
         .map_err(ApiError::library)?;
-    Ok(())
+    Ok(SendResultDto::new(id, result))
 }
 
 /// Delete a message for everyone (revoke). For your own message pass
 /// `participant: None`; as a group admin deleting another user's message, pass
-/// that user's JID (as-is, no LID→PN canonicalization) as `participant`.
+/// that user's JID (as-is, no LID→PN canonicalization) as `participant`. The
+/// returned `message_id` is the revoke's own, not the deleted message's.
 #[tauri::command]
 pub async fn revoke_message(
     jid: String,
@@ -177,16 +167,16 @@ pub async fn revoke_message(
     participant: Option<String>,
     session_id: Option<String>,
     mgr: Mgr<'_>,
-) -> ApiResult<()> {
-    let (_, session) = mgr.session(session_id).await?;
+) -> ApiResult<SendResultDto> {
+    let (id, session) = mgr.session(session_id).await?;
     let to = parse_jid(&jid)?;
     let revoke_type = revoke_type(participant.as_deref())?;
-    session
+    let result = session
         .client
         .revoke_message_raw(to, message_id, revoke_type)
         .await
         .map_err(ApiError::library)?;
-    Ok(())
+    Ok(SendResultDto::new(id, result))
 }
 
 /// Delete a message locally only ("delete for me"). For a group message or

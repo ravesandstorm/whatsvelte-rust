@@ -91,7 +91,7 @@ the UI needs first; the rest are added as Phase 2 demands them.
 | `send_message` | `client.send_message(jid, wa::Message)` | `{ jid, message: MessageInput } → SendResult` | 1 |
 | `reply_text` | `send_message` + quote context | `{ jid, text, quotedId, quotedFromMe } → SendResult` | 2 |
 | `edit_message` | `client.edit_message(jid, id, msg)` | `{ jid, messageId, newText } → { messageId }` | 2 |
-| `revoke_message` | `client.revoke_message(chat, id, RevokeType)` | `{ jid, messageId } → ()` | 2 |
+| `revoke_message` | `client.revoke_message(chat, id, RevokeType)` | `{ jid, messageId } → SendResult` | 2 |
 | `send_reaction` | `client.send_reaction(key, emoji)` | `{ jid, messageId, fromMe, emoji } → SendResult` | 2 |
 | `send_media` | `client.upload(...)` + `send_message` | `{ jid, kind, bytes\|path, caption? } → SendResult` | 2 |
 | `mark_read` | `client.mark_chat_as_read(jid, from?)` | `{ jid, fromMessageId? } → ()` | 1 |
