@@ -13,6 +13,7 @@ import type {
   MediaDescriptorDto,
   MediaSendOptions,
   PairCodeDto,
+  ReadUpTo,
   ResolveJidDto,
   SendResultDto,
   StatusDto,
@@ -63,14 +64,25 @@ export const api = {
     fromMe: boolean,
     emoji: string,
     participant: string | null,
-  ) => invoke<SendResultDto>("send_reaction", { jid, targetId, fromMe, emoji, participant }),
+    /** A channel post's server id; with null the backend looks it up. */
+    serverId: number | null,
+  ) =>
+    invoke<SendResultDto>("send_reaction", {
+      jid,
+      targetId,
+      fromMe,
+      emoji,
+      participant,
+      serverId,
+    }),
   // Both "read" signals are gated here, the last stop before the wire, so no
   // caller can leak a read while the user has read receipts turned off:
   // `markRead` syncs "chat read" to the server (and from there to the phone),
   // `markReadMessages` sends blue ticks to the sender. Local unread state is
   // still cleared by the callers either way.
-  markRead: (jid: string) =>
-    settings.sendReadReceipts ? invoke<void>("mark_read", { jid }) : Promise.resolve(),
+  // `upTo` limits a late "chat read" to what had been seen by then.
+  markRead: (jid: string, upTo: ReadUpTo | null = null) =>
+    settings.sendReadReceipts ? invoke<void>("mark_read", { jid, upTo }) : Promise.resolve(),
   markReadMessages: (jid: string, sender: string | null, messageIds: string[]) =>
     settings.sendReadReceipts
       ? invoke<void>("mark_read_messages", { jid, sender, messageIds })
